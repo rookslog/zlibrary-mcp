@@ -289,7 +289,13 @@ export function prepareSearch(
         return invalid('Copy identity changed source or reused a reference.');
       refs.add(copy.ref);
       const filterResult = checkMergedRowFilters(
-        { ...copy.metadata, extension: copy.metadata.format },
+        {
+          ...copy.metadata,
+          // Built-in sources keep the raw book beside compact display metadata.
+          // Never fall back to the display year when the raw year is unknown.
+          year: copy.book ? copy.book.year : copy.metadata.year,
+          extension: copy.metadata.format,
+        },
         plan.request,
       );
       if (filterResult.status === 'pass') matched++;

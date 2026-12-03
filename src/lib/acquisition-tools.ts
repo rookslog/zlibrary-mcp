@@ -663,7 +663,7 @@ export class AcquisitionTools {
       ...retained.copy,
       metadata: result,
       filterResult: checkMergedRowFilters(
-        { ...result, extension: result.format },
+        { ...result, year: merged.year, extension: result.format },
         retained.request,
       ),
     };
@@ -827,7 +827,10 @@ export class AcquisitionTools {
         metadata,
         md5: book.md5,
         rank: index + 1,
-        filterResult: checkMergedRowFilters({ ...metadata, extension: metadata.format }, request),
+        filterResult: checkMergedRowFilters(
+          { ...metadata, year: book.year, extension: metadata.format },
+          request,
+        ),
         downloadAvailable: this.capabilities(source).download_available,
         quotaRemaining: this.estimates.get(source)?.remaining,
       };

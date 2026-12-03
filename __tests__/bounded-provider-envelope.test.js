@@ -144,3 +144,143 @@ test.each([
   expect(line).not.toContain('oversized');
   expect(line).not.toContain('Provider title');
 });
+
+const httpAggregate = [
+  ...Array.from({ length: 3 }, (_, i) => ({
+    provider: 'libgen', host: `http-${i}.example.test`, reason: 'http_error', detail: 'HTTP 503',
+  })),
+  ...Array.from({ length: 3 }, (_, i) => ({
+    provider: 'libgen', host: `protocol-${i}.example.test`, reason: 'protocol_error',
+    detail: longText,
+  })),
+];
+
+async function assertProductionVerdict(stderr) {
+  const environment = jest.replaceProperty(process, 'env', {
+    PATH: process.env.PATH, CIRCUIT_BREAKER_THRESHOLD: '1', ZLIBRARY_SESSION_MODE: 'per-call',
+  });
+  try {
+    // Each invocation needs a fresh breaker, not one opened by an earlier test.
+    jest.resetModules();
+    const { invokeAcquisitionBridge, getSearchState } = await import('../lib/zlibrary-api.js');
+    expect(Buffer.byteLength(stderr)).toBeLessThanOrEqual(2048);
+    runPythonBridge.mockClear();
+    runPythonBridge.mockRejectedValue(Object.assign(new Error('exit'), {
+      exitCode: 1, stderr, context: { details: { request_issued: true } },
+    }));
+    expect(getSearchState({}).libgen.breaker).toBe('closed');
+    const error = await invokeAcquisitionBridge('search_multi_source', {
+      query: 'book', source: 'libgen',
+    }).catch(e => e);
+    expect(error.context.details.request_issued).toBe(true);
+    const projected = errorEnvelope(error, 'search', 'libgen').error;
+    expect(projected).toMatchObject({
+      code: 'provider_error', retry: 'safe', detail: { reason: 'protocol_error' },
+    });
+    expect(JSON.stringify(projected)).not.toContain('Provider title');
+    expect(JSON.stringify(projected)).not.toContain('omitted_failures');
+    expect(getSearchState({}).libgen.breaker).toBe('open');
+    expect(getSearchState({}).annas.breaker).toBe('closed');
+    expect(runPythonBridge).toHaveBeenCalledTimes(1);
+  } finally {
+    environment.restore();
+  }
+}
+
+test('production acquisition bridge counts a compacted HTTP 503 aggregate', async () => {
+  await assertProductionVerdict(emitFailure('aggregate', httpAggregate));
+});
+
+test('production acquisition bridge counts a compacted stderr fixture without spawning Python',
+  async () => {
+    // The expected projection of the oversized aggregate above lets us check
+    // the production consumer independently of Python process availability.
+    const failures = httpAggregate.map(({ detail, ...fields }) =>
+      fields.reason === 'http_error' ? { ...fields, detail } : fields);
+    const stderr = JSON.stringify({
+      error: 'Bridge failure (diagnostic text omitted)',
+      type: 'AllSourcesFailedError',
+      details: { operation: 'search', failures },
+    });
+    await assertProductionVerdict(stderr);
+  });
+
+test('compacted child witnesses agree with all Node classifiers', async () => {
+  const { isTransientDependencyError } = await import('../lib/retry-manager.js');
+  const { isConfigurationBridgeDetail, isPermanentBridgeDetail } =
+    await import('../lib/python-bridge.js');
+  const reasons = [
+    'aborted', 'timeout', 'auth_rejected', 'auth_backoff', 'login_failed',
+    'configuration_error', 'login_state_changed', 'login_metadata_unavailable',
+    'quota_exhausted', 'invalid_argument', 'output_refused', 'internal', 'breaker_open',
+    'dns_failure', 'dns_timeout', 'connect_timeout', 'connect_refused', 'connect_error',
+    'tls_error', 'read_timeout', 'search_timeout', 'walk_budget_exhausted',
+    'mirror_slice_exhausted', 'integrity_mismatch', 'http_error', 'protocol_error',
+    'partial_transfer', 'not_found', 'unknown',
+  ];
+  const candidates = [
+    ...reasons.map(reason => ({ reason })),
+    ...Array.from({ length: 500 }, (_, i) => ({
+      reason: 'http_error', detail: `HTTP ${i + 100}`,
+    })),
+    ...['HTTP 503 extra', 'HTTP 503\n', 'HTTP ５０３', 'HTTP 099', 'HTTP 600'].map(detail => ({
+      reason: 'http_error', detail,
+    })),
+    ...[408, 429, 500, 404, '503'].map(status_code => ({
+      reason: 'http_error', status_code, detail: 'HTTP 503',
+    })),
+  ];
+  // A false negative loses a sole transient witness; a false positive can
+  // crowd out the genuine witness later in the same list.
+  function aggregate(candidate, mixed, baseline) {
+    const failures = Array.from({ length: 40 }, (_, i) => ({
+      provider: 'libgen', host: `mirror-${i}.example.test`, reason: baseline,
+    }));
+    failures[36] = { ...failures[36], ...candidate };
+    if (mixed) failures[37].reason = 'read_timeout';
+    return { error: 'diagnostic '.repeat(200), type: 'AllSourcesFailedError', details: { failures } };
+  }
+  const cases = [
+    ...candidates.flatMap(candidate => [false, true].map(mixed =>
+      aggregate(candidate, mixed, 'protocol_error'))),
+    ...reasons.map(reason => aggregate({ reason }, false, 'configuration_error')),
+    ...reasons.map(reason => aggregate({ reason }, false, 'quota_exhausted')),
+  ];
+  // Send one batch, rather than launching a fresh Python process per status.
+  const child = spawnSync('.venv/bin/python', ['-c', `
+import json, sys
+sys.path.insert(0, 'lib')
+from python_bridge import _encode_bridge_failure
+for info in json.load(sys.stdin):
+    print(_encode_bridge_failure(info))
+`], {
+    input: JSON.stringify(cases), encoding: 'utf8', timeout: 30000, maxBuffer: 8 * 1024 * 1024,
+    env: { PATH: process.env.PATH },
+  });
+  expect(child.error).toBeUndefined();
+  expect(child.status).toBe(0);
+  const lines = child.stdout.trim().split('\n');
+  expect(lines).toHaveLength(cases.length);
+  for (const [index, full] of cases.entries()) {
+    const parsed = parseBridgeErrorEnvelope(lines[index]);
+    expect(parsed).not.toBeNull();
+    expect(parsed.details.omitted_failures).toBeGreaterThan(0);
+    const before = { context: { details: full.details } };
+    const after = { context: { details: parsed.details } };
+    const verdict = value => {
+      const { attempts, ...classification } = errorEnvelope(value, 'download', 'libgen').error;
+      return classification;
+    };
+    expect({
+      index, verdict: verdict(after),
+      transient: isTransientDependencyError(after),
+      configuration: isConfigurationBridgeDetail(parsed.details),
+      permanent: isPermanentBridgeDetail(parsed.details),
+    }).toEqual({
+      index, verdict: verdict(before),
+      transient: isTransientDependencyError(before),
+      configuration: isConfigurationBridgeDetail(full.details),
+      permanent: isPermanentBridgeDetail(full.details),
+    });
+  }
+}, 40000);

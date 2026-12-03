@@ -46,9 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Oversized non-EAPI bridge failure diagnostics drop free text and, if needed,
-  compact mirror attempts while retaining the first integrity and final verdict;
-  provider failures no longer become generic internal errors due to long diagnostics.
+- Non-EAPI bridge failure envelopes stay within the 2,048-byte parser limit.
+  Oversized diagnostics drop free text, replace invalid hostnames, and retain
+  classification and dependency-health evidence for source failures. A compacted
+  failure may list fewer attempts than were actually made.
 
 - Remaining caller budgets are rounded down to whole milliseconds before bridge
   dispatch; a nonpositive remainder stops the call. Metadata cancellation remains

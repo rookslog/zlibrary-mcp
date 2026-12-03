@@ -46,6 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Oversized non-EAPI bridge failure diagnostics drop free text and, if needed,
+  compact mirror attempts while retaining the first integrity and final verdict;
+  provider failures no longer become generic internal errors due to long diagnostics.
+
 - Remaining caller budgets are rounded down to whole milliseconds before bridge
   dispatch; a nonpositive remainder stops the call. Metadata cancellation remains
   cancellation and starts no provider work.

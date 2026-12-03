@@ -550,6 +550,73 @@ def _safe_diagnostic(value):
     return visit(value)
 
 
+# Match parseBridgeErrorEnvelope in src/lib/python-bridge.ts. The runner also
+# retains only a bounded stderr tail. Keep the existing JSON bytes when possible.
+_BRIDGE_FAILURE_MAX_BYTES = 2048
+
+
+def _encode_bridge_failure(info):
+    """Compact non-EAPI diagnostics while retaining structured evidence."""
+    encoded = json.dumps(info)
+    if len(encoded.encode("utf-8")) <= _BRIDGE_FAILURE_MAX_BYTES:
+        return encoded
+
+    def without_prose(value):
+        return {
+            key: val for key, val in value.items() if key not in ("detail", "message")
+        }
+
+    def compact():
+        return json.dumps(info, separators=(",", ":"))
+
+    def fits(value):
+        return len(value.encode("utf-8")) <= _BRIDGE_FAILURE_MAX_BYTES
+
+    # The parser requires a string error. Replace, rather than slice, the
+    # already-redacted diagnostic values so no redaction marker can be split.
+    info = {**info, "error": "Bridge failure (diagnostic text omitted)"}
+    if "details" not in info:
+        return compact()
+
+    details = without_prose(info["details"])
+    info["details"] = details
+    if "failures" not in details:
+        return compact()
+
+    failures = [without_prose(failure) for failure in details["failures"]]
+    details["failures"] = failures
+    encoded = compact()
+    if fits(encoded) or not failures:
+        return encoded
+
+    # The classifier prefers the first integrity verdict, otherwise the last
+    # child. Reserve both before filling the remaining room in original order.
+    required = {len(failures) - 1}
+    for index, failure in enumerate(failures):
+        if failure.get("reason") == "integrity_mismatch":
+            required.add(index)
+            break
+
+    def select(indices):
+        details["failures"] = [failures[index] for index in sorted(indices)]
+        details["omitted_failures"] = len(failures) - len(indices)
+        return compact()
+
+    # Mandatory structured values must themselves fit; this cannot repair an
+    # oversized hostname without changing the host attribution contract.
+    selected = required.copy()
+    encoded = select(selected)
+    for index in range(len(failures)):
+        if index in selected:
+            continue
+        candidate = selected | {index}
+        candidate_encoded = select(candidate)
+        if fits(candidate_encoded):
+            selected = candidate
+            encoded = candidate_encoded
+    return encoded
+
+
 def _safe_eapi_details(detail):
     """Retain closed control/source evidence, never hostnames or provider prose."""
     from lib.sources.errors import REASON_TEXT
@@ -2620,7 +2687,9 @@ async def main():
             print(encode_failure(error_info, mcp=True))
         else:
             print(
-                encode_failure(error_info) if diagnostics else json.dumps(error_info),
+                encode_failure(error_info)
+                if diagnostics
+                else _encode_bridge_failure(error_info),
                 file=sys.stderr,
             )
             sys.exit(1)

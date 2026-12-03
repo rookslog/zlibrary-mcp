@@ -53,6 +53,11 @@ def source_download(monkeypatch, tmp_path):
     "body",
     [
         b" " * 4000 + HTML,
+        b" " * 4090 + HTML,  # The closing > of <html> is byte 4096.
+        b'<html lang="en">' + HTML,
+        b"<head\n>" + HTML,
+        b'<body class="x">' + HTML,
+        b'<script src="x">' + HTML,
         b"<!-- comment -->" + HTML,
         b"<!-- comment -->plain text",
         b"<!-- comment --> <Other/>",
@@ -62,10 +67,17 @@ def source_download(monkeypatch, tmp_path):
         b"<!-- comment -->plain text <FictionBook>",
         b"<!-- first --> <!-- second -->" + HTML,
         b"<!-- unclosed <FictionBook>",
+        b"<!--><FictionBook>",
+        b"<!---><FictionBook>",
         b"<!--" + b" " * 4092 + b"--><FictionBook>",
     ],
     ids=[
         "late-html",
+        "html-ends-at-window",
+        "html-attribute",
+        "head-newline",
+        "body-attribute",
+        "script-attribute",
         "comment-html",
         "comment-text",
         "comment-other-element",
@@ -75,6 +87,8 @@ def source_download(monkeypatch, tmp_path):
         "comment-text-before-root",
         "two-comments-html",
         "unclosed-comment",
+        "overlapping-comment-close-two-hyphens",
+        "overlapping-comment-close-one-hyphen",
         "comment-closes-outside-window",
     ],
 )
@@ -116,8 +130,18 @@ async def test_shared_html_refusal_precedes_md5_mismatch(
             ".fb2",
             "signature",
         ),
+        (b"<!---->" + FB2, ".fb2", "signature"),
+        (b"<htmlish quoted example", ".txt", "printable_text"),
         (b"<header>Literal text example", ".txt", "printable_text"),
         (b"<bodyguard quoted example", ".txt", "printable_text"),
+        (b"<scripted quoted example", ".txt", "printable_text"),
+        # The closing > of <html> is byte 4097, just outside the window.
+        pytest.param(
+            b" " * 4091 + b"<html> is a literal example in this text document.",
+            ".txt",
+            "printable_text",
+            id="html-ends-just-outside-window",
+        ),
     ],
 )
 async def test_shared_accepts_non_html(

@@ -55,8 +55,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   followed directly by the case-sensitive `<FictionBook` root name followed
   by whitespace or `>` within that window. This refuses comment-led text in
   every format except for the FictionBook signature. The same byte check
-  applies to shared source transfers. This is not general document validation;
-  Z-Library reports a provider protocol error without automatic retry.
+  applies to shared LibGen/Anna's transfers, which now accept comment-led
+  FictionBook files (previously refused) subject to catalogue MD5 matching.
+  This is not general document validation; Z-Library reports a provider
+  protocol error without automatic retry.
 
 - Remaining caller budgets are rounded down to whole milliseconds before bridge
   dispatch; a nonpositive remainder stops the call. Metadata cancellation remains

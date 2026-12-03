@@ -227,14 +227,16 @@ whitespace lead directly to the case-sensitive `<FictionBook` root name
 followed by whitespace or `>` within that window. A text file opening with a
 comment is therefore refused regardless of its declared format, except for
 that FictionBook signature. The shared LibGen/Anna's transfer path uses the
-same byte check (and retains its separate HTML content-type refusal).
+same byte check, now accepting previously refused comment-led FictionBook
+files subject to catalogue MD5 matching (and retaining its separate HTML
+content-type refusal).
 
 This is a check for recognisable leading HTML only, regardless of declared
 content type; it does not detect HTML fragments lacking the listed leading
 markers, XHTML pages starting with an XML declaration, or non-HTML error bodies.
-It does not validate document structure or catalogue MD5. Z-Library does
-not retry this refusal; no document or complete receipt is published, though
-the initial intent may remain.
+The byte check does not validate document structure or catalogue MD5.
+Z-Library does not retry this refusal; no document or complete receipt is
+published, though the initial intent may remain.
 
 `transfer_skipped` means this call read the receipt and hashed the current
 published bytes without contacting a provider. `reused` means a transfer occurred

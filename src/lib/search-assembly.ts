@@ -33,6 +33,7 @@ export type CollectedSource =
       state: 'answered';
       ms: number;
       copies: readonly CatalogueCopy[];
+      rawBookYear?: true;
       more?: true;
       nativeSent?: Readonly<Record<string, unknown>>;
     }
@@ -291,9 +292,9 @@ export function prepareSearch(
       const filterResult = checkMergedRowFilters(
         {
           ...copy.metadata,
-          // Built-in sources keep the raw book beside compact display metadata.
-          // Never fall back to the display year when the raw year is unknown.
-          year: copy.book ? copy.book.year : copy.metadata.year,
+          // Built-in windows use the raw year, even when unknown. Registered
+          // adapters own their metadata regardless of the shape of their book.
+          ...(result.rawBookYear ? { year: copy.book?.year } : {}),
           extension: copy.metadata.format,
         },
         plan.request,

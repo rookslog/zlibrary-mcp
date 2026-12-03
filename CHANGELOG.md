@@ -46,8 +46,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Local year filters and retained detail evidence use the raw catalogue year,
-  so ambiguous numeric strings count as unknown rather than matching a range.
+- Built-in sources' local year filters and retained detail evidence use the raw
+  catalogue year, so ambiguous numeric strings count as unknown rather than
+  passing or failing a range check.
   Unfiltered numeric year displays are unchanged.
 - Remaining caller budgets are rounded down to whole milliseconds before bridge
   dispatch; a nonpositive remainder stops the call. Metadata cancellation remains

@@ -148,6 +148,37 @@ test('the adapter window counts raw year outcomes before assembly recomputes the
   expect(window.rows.map(r => r.filterResult.status)).toEqual(['unknown', 'pass']);
 });
 
+test.each(['libgen', 'annas', 'zlibrary'])(
+  '%s adapter counts and assembly agree on raw year outcomes',
+  async source => {
+    const books = [
+      row('Ambiguous match', 'pdf', { year: '2e3' }),
+      row('Ambiguous rejection', 'pdf', { year: '1999.0' }),
+      row('Readable match', 'pdf', { year: '2000 Juin' }),
+      row('Readable rejection', 'pdf', { year: 1999 }),
+    ];
+    const invoke = jest.fn(async () => ({ books }));
+    const { call, server } = await fixture(invoke, zenv);
+    const request = { query: 'book', year_from: 2000 };
+    const reply = await call({ ...request, sources: [source] });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    const adapter = server.tools.registry.sources.find(spec => spec.name === source);
+    const window = await adapter.searchWindow(
+      { ...request, limit: 50, multiSource: false },
+      new AbortController().signal,
+    );
+    expect(window.rows.map(r => r.filterResult.status)).toEqual([
+      'unknown', 'unknown', 'pass', 'fail',
+    ]);
+    expect(window.accepted).toBe(1);
+    expect(reply.sources[source]).toMatchObject({
+      rows: window.accepted,
+      filtering: { examined: 4, matched: 1, rejected: 1, unknown: 2 },
+    });
+    expect(reply.rows.map(r => r.title)).toEqual(['Readable match']);
+  },
+);
+
 test('a selectable ambiguous-year alternate stays unknown when reading its detail', async () => {
   const md5 = 'a'.repeat(32);
   const { call, client } = await fixture(async () => ({

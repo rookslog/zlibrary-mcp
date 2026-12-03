@@ -882,6 +882,7 @@ export class AcquisitionTools {
       ),
     );
     const issued: Promise<SearchWindow>[] = [];
+    const usesBuiltInWindows = !this.runtime.registry;
     const registry = new SourceRegistry(
       this.registry.sources.map((spec) => {
         const view = plan.sources.find((view) => view.name === spec.name)!;
@@ -890,9 +891,9 @@ export class AcquisitionTools {
           capabilities: () => view.capabilities,
           defaultSearch: () => view.defaultSearch,
           searchWindow: (request, signal) => {
-            const work = this.runtime.registry
-              ? spec.searchWindow(request, signal)
-              : this.sourceWindow(spec.name, request, signal, options);
+            const work = usesBuiltInWindows
+              ? this.sourceWindow(spec.name, request, signal, options)
+              : spec.searchWindow(request, signal);
             issued.push(work);
             return work;
           },
@@ -931,6 +932,7 @@ export class AcquisitionTools {
           source,
           state: 'answered',
           ms: line.ms,
+          ...(usesBuiltInWindows ? { rawBookYear: true as const } : {}),
           copies: window.rows.map((row, index) => ({
             ...row,
             source,

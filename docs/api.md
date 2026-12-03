@@ -147,8 +147,10 @@ strings in that domain, or a leading four-digit year with a recognized
 English/French/Italian/Spanish/German/Portuguese month, season or quarter,
 optionally a day 1–31 (`2014 Juin`, `2001 Spring`, `2001 Q4`). Ranges, two-year
 strings, circa/unlisted suffixes, zero and sub-1000 values remain unknown.
-Readable dates appear as parsed public years. Existing numeric conversion on
-non-year legacy detail/history paths remains unchanged.
+The local check uses the raw catalogue year, not its numeric display
+conversion: for example, `"2e3"` and `"2000.0"` remain unknown to the filter.
+Readable dates appear as parsed public years. Existing numeric display
+conversion is unchanged, including on searches without a year filter.
 
 ## get_book
 

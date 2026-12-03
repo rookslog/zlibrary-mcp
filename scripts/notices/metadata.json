@@ -1,6 +1,6 @@
 {
   "locks": {
-    "package-lock.json": "f604b8460a1817739a036f6326af9012e34cd09df4a849262de26bba83d65ec9",
+    "package-lock.json": "029184cbac9c062fc465b507391d8433113dfac1914cc15c69a0a629a9c200a4",
     "uv.lock": "9bfdd40be1c9c27bedddf4b10d9c0aa10a65e32c66493940362c80b983c5fe3f",
     "zlibrary/setup.cfg": "f6f87201a3f305d2d8be6e9edd7dba94f1add456e99e6e5a1692f9e1062d185e"
   },
@@ -8,7 +8,7 @@
     {
       "kind": "Node",
       "name": "@hono/node-server",
-      "version": "2.1.5",
+      "version": "2.1.11",
       "location": "node_modules/@hono/node-server",
       "license": "MIT",
       "notices": {
@@ -158,7 +158,7 @@
     {
       "kind": "Node",
       "name": "cross-spawn",
-      "version": "7.0.6",
+      "version": "7.1.2",
       "location": "node_modules/cross-spawn",
       "license": "MIT",
       "notices": {
@@ -428,7 +428,7 @@
     {
       "kind": "Node",
       "name": "hono",
-      "version": "4.13.13",
+      "version": "4.13.23",
       "location": "node_modules/hono",
       "license": "MIT",
       "notices": {

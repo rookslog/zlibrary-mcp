@@ -146,6 +146,31 @@ test('fourth-source details use its registered owner and keep source identity', 
   expect(f.events.detail.map((x) => x.slice(0, 2))).toEqual([['held', 'held-0']]);
   expect(f.events.acquire).toEqual([]);
 });
+test.each([
+  ['held', '2000.0'],
+  ['libgen', '2e3'],
+  ['zlibrary', '0x7d0'],
+  ['annas', '+2000'],
+])('registered %s detail filters on the display year for %s', async (source, year) => {
+  const f = extensionFixture({
+    delay: async (_name, request) =>
+      windowFixture(
+        [{ id: 'book', book: { year }, metadata: { title: 'Solaris', year: 2000 } }],
+        {},
+        request,
+      ),
+  });
+  const reply = await f.tools.call('search', {
+    query: 'Solaris',
+    sources: [source],
+    year_from: 2000,
+  });
+  expect(reply.rows).toHaveLength(1);
+  expect(reply.rows[0]).toMatchObject({ source, year: 2000 });
+  const detail = await f.tools.call('get_book', { ref: reply.rows[0].ref });
+  expect(detail).toMatchObject({ source, year: 2000, filter: 'pass' });
+  expect(detail).not.toHaveProperty('unknown');
+});
 test('fourth-source fulfillment uses its registered owner once and never the generic bridge', async () => {
   const f = extensionFixture();
   const reply = await f.tools.call('search', { query: 'Solaris', sources: ['held'] });

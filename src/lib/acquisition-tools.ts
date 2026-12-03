@@ -663,7 +663,11 @@ export class AcquisitionTools {
       ...retained.copy,
       metadata: result,
       filterResult: checkMergedRowFilters(
-        { ...result, year: merged.year, extension: result.format },
+        {
+          ...result,
+          ...(!this.runtime.registry ? { year: merged.year } : {}),
+          extension: result.format,
+        },
         retained.request,
       ),
     };

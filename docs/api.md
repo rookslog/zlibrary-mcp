@@ -217,12 +217,24 @@ evidence. The server never substitutes one, retries on another source, or
 treats matching catalogue MD5 as receipt identity. The caller chooses any new
 copy explicitly. Existing receipt identity and refusal rules apply unchanged.
 
-Fresh Z-Library transfers reject recognisable leading HTML pages as
-`provider_error` (`detail.reason: protocol_error`), even if the response
-claims to be a document. This bounded byte-signature check ignores the declared
-content type, does not validate document structure or catalogue MD5, and
-does not retry. A refused transfer leaves no published document or complete
-receipt; the initial intent may remain.
+Fresh Z-Library transfers reject a body as `provider_error`
+(`detail.reason: protocol_error`) if its first non-whitespace bytes within the
+first 4,096 bytes (after an optional UTF-8 BOM) match, case-insensitively,
+`<!doctype` followed by whitespace and `html`, or `<html`, `<head`,
+`<body` or `<script` followed by whitespace or `>`. A leading `<!--`
+also causes refusal unless one or more complete comments followed only by
+whitespace lead directly to the case-sensitive `<FictionBook` root name
+followed by whitespace or `>` within that window. A text file opening with a
+comment is therefore refused regardless of its declared format, except for
+that FictionBook signature. The shared LibGen/Anna's transfer path uses the
+same byte check (and retains its separate HTML content-type refusal).
+
+This is a check for recognisable leading HTML only, regardless of declared
+content type; it does not detect HTML fragments lacking the listed leading
+markers, XHTML pages starting with an XML declaration, or non-HTML error bodies.
+It does not validate document structure or catalogue MD5. Z-Library does
+not retry this refusal; no document or complete receipt is published, though
+the initial intent may remain.
 
 `transfer_skipped` means this call read the receipt and hashed the current
 published bytes without contacting a provider. `reused` means a transfer occurred

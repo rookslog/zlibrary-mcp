@@ -4,6 +4,7 @@ import hashlib
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -102,6 +103,16 @@ async def acquire(tmp_path, book=BOOK, filename="chosen.pdf", **kwargs):
         [b"<body>" + HTML],
         [b"<script>" + HTML],
         [b"<!-- comment -->" + HTML],
+        [b" " * 4000, HTML],
+        [b"<!-- comment -->plain text"],
+        [b"<!-- comment --> <Other/>"],
+        [b"<!-- comment --> <FictionBookish>"],
+        [b"<!-- comment --> <FictionBook/>"],
+        [b"<!-- comment --> <fictionbook>"],
+        [b"<!-- comment -->plain text <FictionBook>"],
+        [b"<!-- first --> <!-- second -->" + HTML],
+        [b"<!-- unclosed <FictionBook>"],
+        [b"<!--" + b" " * 4092 + b"--><FictionBook>"],
     ],
     ids=[
         "bare",
@@ -112,6 +123,16 @@ async def acquire(tmp_path, book=BOOK, filename="chosen.pdf", **kwargs):
         "body",
         "script",
         "comment",
+        "late-html",
+        "comment-text",
+        "comment-other-element",
+        "comment-root-prefix",
+        "comment-root-slash",
+        "comment-lowercase-root",
+        "comment-text-before-root",
+        "two-comments-html",
+        "unclosed-comment",
+        "comment-closes-outside-window",
     ],
 )
 @pytest.mark.parametrize(
@@ -129,6 +150,7 @@ async def test_html_cannot_complete_or_be_reused(
     assert caught.value.provider == "zlibrary"
     assert caught.value.host == "download.example.test"
     assert caught.value.reason == "protocol_error"
+    assert caught.value.detail == "Download returned an HTML body"
     assert not (tmp_path / "chosen.pdf").exists()
     receipt = tmp_path / "chosen.pdf.acq.json"
     record = json.loads(receipt.read_text())
@@ -190,6 +212,18 @@ async def test_pdf_succeeds_and_reuses_receipt(
     "extension,body",
     [
         ("fb2", b'<?xml version="1.0"?><FictionBook><body/></FictionBook>'),
+        (
+            "fb2",
+            b"<!-- made by a converter -->\n"
+            b'<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">'
+            b"<body/></FictionBook>",
+        ),
+        (
+            "fb2",
+            b"<!-- first --> \n<!-- second -->\t<FictionBook><body/></FictionBook>",
+        ),
+        ("txt", b"<header>Literal text example"),
+        ("txt", b"<bodyguard quoted example"),
         ("rtf", b"{\\rtf1 synthetic text}"),
         ("txt", b"Plain text mentions <html> later."),
         ("txt", b" " * 4096 + b"<html> is a literal example in this text document."),
@@ -279,5 +313,53 @@ async def test_html_failure_envelope_is_closed(
     assert "offline-query-marker" not in streams.err
     assert "offline-key" not in streams.err
     assert not list(tmp_path.glob("*.pdf"))
+    assert len(requests) == 1
+    client.get_download_link.assert_awaited_once_with(123, "offline-hash")
+
+
+@pytest.mark.asyncio
+async def test_public_acquire_html_failure_envelope_is_closed(
+    tmp_path, offline_download, monkeypatch, capsys, caplog
+):
+    client, requests, serve = offline_download
+    serve([HTML], "application/pdf")
+    monkeypatch.setattr(bridge, "_session_input", None)
+    monkeypatch.setattr(bridge, "_source_router", None)
+    monkeypatch.setattr(
+        bridge, "resolve_login", lambda: SimpleNamespace(origin="environment")
+    )
+    monkeypatch.setattr(
+        bridge, "initialize_eapi_client", AsyncMock(return_value=client)
+    )
+    args = {"book_details": BOOK, "output_dir": str(tmp_path), "filename": "chosen.pdf"}
+    monkeypatch.setattr(
+        sys, "argv", ["python_bridge.py", "acquire_book", json.dumps(args)]
+    )
+
+    with pytest.raises(SystemExit) as stopped:
+        await bridge.main()
+
+    assert stopped.value.code == 1
+    streams = capsys.readouterr()
+    assert streams.out == ""
+    envelope = json.loads(streams.err.strip().splitlines()[-1])
+    assert envelope["details"] == {"reason": "protocol_error"}
+    assert envelope["diagnostics"]["failure_kind"] != "auth_rejected"
+    diagnostics = streams.err + caplog.text
+    for marker in (
+        "download.example.test",
+        "api.example.test",
+        "offline-page-title-marker",
+        "token=offline-query-marker",
+        "offline-query-marker",
+        "offline-key",
+    ):
+        assert marker not in diagnostics
+    assert not (tmp_path / "chosen.pdf").exists()
+    record = json.loads((tmp_path / "chosen.pdf.acq.json").read_text())
+    assert record["state"] == "intent"
+    assert record["sha256"] is None
+    assert record["bytes"] is None
+    assert not list(tmp_path.glob(".eapi-*"))
     assert len(requests) == 1
     client.get_download_link.assert_awaited_once_with(123, "offline-hash")

@@ -316,11 +316,20 @@ def signature_probe(signature: bytes) -> bytes:
 
 def looks_like_html(signature: bytes) -> bool:
     """Recognize common leading HTML shapes independent of response headers."""
-    probe = signature_probe(signature).lower()
+    probe = signature_probe(signature)
+    if probe.startswith(b"<!--"):
+        # XML comments are indistinguishable from HTML comments. Refuse them
+        # unless complete leading comments are followed by a FictionBook root.
+        while probe.startswith(b"<!--"):
+            end = probe.find(b"-->", 4)
+            if end == -1:
+                return True
+            probe = probe[end + 3 :].lstrip()
+        return not bool(re.match(rb"<FictionBook(?:\s|>)", probe))
     return bool(
         re.match(
-            rb"^(?:<!doctype\s+html|<html(?:\s|>)|<head(?:\s|>)|<body(?:\s|>)|<script(?:\s|>)|<!--)",
-            probe,
+            rb"^(?:<!doctype\s+html|<html(?:\s|>)|<head(?:\s|>)|<body(?:\s|>)|<script(?:\s|>))",
+            probe.lower(),
         )
     )
 

@@ -43,8 +43,15 @@ for (const mode of ['timeout', 'wall', 'ambiguous400', 'success0']) {
         const before = await h.stats();
         await h.mode({ mode });
         const reply = await h.call(c, 'search', { sources: ['zlibrary'], query: 'ambiguous' }, true);
-        // success:0 is silently normalized to empty books on master; retain that observation.
-        expect(Boolean(reply.error) || reply.rows?.length === 0).toBe(true);
+        if (mode === 'success0') {
+          // HTTP 200 with success:0 is a provider refusal, not an empty answer.
+          expect(reply.error).toMatchObject({
+            code: 'provider_error',
+            detail: { reason: 'protocol_error' },
+          });
+        } else {
+          expect(Boolean(reply.error) || reply.rows?.length === 0).toBe(true);
+        }
         await h.mode({ mode: 'healthy' });
         expect((await h.call(c, 'search', { sources: ['zlibrary'], query: 'recovered' })).rows[0].title).toBe(
           'Rehearsal recovered',

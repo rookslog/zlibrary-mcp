@@ -764,6 +764,17 @@ async def eapi_health_check() -> dict:
         }
 
 
+def _reject_failed_book_response(response: dict):
+    """Reject explicit business failures before absent books become empty results."""
+    if response.get("success") == 0:
+        # Provider prose is untrusted, including short, regex-clean secret values.
+        raise ProviderResponseError(
+            "zlibrary",
+            detail="Unsuccessful EAPI book response",
+            reason="protocol_error",
+        )
+
+
 async def search(
     query,
     exact=False,
@@ -825,6 +836,7 @@ async def search(
         extensions=ext_list,
     )
 
+    _reject_failed_book_response(response)
     books = normalize_eapi_search_response(response)
 
     return {"retrieved_from_url": f"EAPI search: {query}", "books": books}
@@ -1043,6 +1055,7 @@ async def get_download_history(count=10, page=1):
     _validate_page(count, page)
     eapi = await get_eapi_client()
     response = await eapi.get_downloaded(limit=count, page=page)
+    _reject_failed_book_response(response)
     books = response.get("books", [])
     return [
         {

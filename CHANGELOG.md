@@ -46,6 +46,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Z-Library search and account history distinguish unsuccessful business
+  replies from successful empty results. Unknown business failures use the
+  existing provider error contract without exposing provider prose or refreshing
+  the session; mixed-source searches retain the other sources' rows.
+
 - Remaining caller budgets are rounded down to whole milliseconds before bridge
   dispatch; a nonpositive remainder stops the call. Metadata cancellation remains
   cancellation and starts no provider work.

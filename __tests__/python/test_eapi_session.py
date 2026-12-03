@@ -409,6 +409,8 @@ def test_bridge_debug_suppresses_wire_cookie_logs(service, monkeypatch, caplog):
 @pytest.mark.parametrize(
     "function,args",
     [
+        ("search", {"query": "offline"}),
+        ("get_download_history", {}),
         ("full_text_search", {"query": "offline", "phrase": True}),
         ("get_book_metadata_complete", {"book_id": "1", "book_hash": "fake"}),
         ("eapi_health_check", {}),
@@ -520,12 +522,85 @@ async def test_business_success_zero_signals_validation_on_private_channel(
     monkeypatch.setattr(
         sys, "argv", ["python_bridge.py", "search", '{"query":"offline"}']
     )
-    await python_bridge.main()
+    with pytest.raises(SystemExit) as stopped:
+        await python_bridge.main()
     output = capsys.readouterr()
     assert service["updates"][0]["validate_next"] is True
-    result = json.loads(json.loads(output.out)["content"][0]["text"])
-    assert result["books"] == []
+    assert stopped.value.code == 1
+    assert output.out == ""
+    envelope = json.loads(output.err.strip().splitlines()[-1])
+    assert envelope["details"]["reason"] == "protocol_error"
     assert "fake-cookie-marker" not in output.out + output.err
+
+
+@pytest.mark.parametrize(
+    "operation,args,path",
+    [
+        ("search", {"query": "offline"}, "/eapi/book/search"),
+        ("get_download_history", {}, "/eapi/user/book/downloaded"),
+    ],
+)
+@pytest.mark.parametrize(
+    "provider_error",
+    [
+        "Unknown expiry",
+        "fake-cookie-marker-1",
+        "fake-password-marker",
+        "reader@example.test",
+        pytest.param("untrusted\n" + "x" * 3000, id="oversized-unsafe"),
+    ],
+)
+async def test_unsuccessful_business_reply_is_source_failure(
+    service, monkeypatch, capsys, caplog, operation, args, path, provider_error
+):
+    await seed(service, monkeypatch)
+    service["requests"].clear()
+    service["updates"].clear()
+    service["operation"] = {"success": 0, "error": provider_error}
+    monkeypatch.setattr(sys, "argv", ["python_bridge.py", operation, json.dumps(args)])
+    with pytest.raises(SystemExit) as stopped:
+        await python_bridge.main()
+    output = capsys.readouterr()
+    assert stopped.value.code == 1
+    assert output.out == ""
+    line = output.err.strip().splitlines()[-1]
+    assert len(line.encode()) <= 2048
+    envelope = json.loads(line)
+    assert envelope["details"]["reason"] == "protocol_error"
+    assert envelope["diagnostics"]["failure_kind"] == "ambiguous_status"
+    assert service["updates"][0]["validate_next"] is True
+    assert service["logins"] == 1
+    assert [request[1] for request in service["requests"]] == [path]
+    for marker in (
+        provider_error,
+        "untrusted",
+        "fake-cookie-marker",
+        "fake-password-marker",
+        "reader@example.test",
+    ):
+        assert marker not in output.out + output.err + caplog.text
+
+
+@pytest.mark.parametrize(
+    "operation,args,expected",
+    [
+        (
+            "search",
+            {"query": "offline"},
+            {"books": [], "retrieved_from_url": "EAPI search: offline"},
+        ),
+        ("get_download_history", {}, []),
+    ],
+)
+async def test_empty_business_success_still_answers(
+    service, monkeypatch, capsys, operation, args, expected
+):
+    await seed(service, monkeypatch)
+    service["operation"] = {"success": 1, "books": []}
+    monkeypatch.setattr(sys, "argv", ["python_bridge.py", operation, json.dumps(args)])
+    await python_bridge.main()
+    result = json.loads(json.loads(capsys.readouterr().out)["content"][0]["text"])
+    assert result == expected
 
 
 async def test_short_password_cannot_rewrite_diagnostic_schema(

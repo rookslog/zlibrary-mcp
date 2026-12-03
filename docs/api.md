@@ -77,6 +77,11 @@ current public LibGen registration remains locally searchable.
 | None answered, at least two in intent | `all_sources_failed` |
 | Caller cancelled | `cancelled` |
 
+An explicit unsuccessful Z-Library business reply (including HTTP 200 with
+`success: 0`) is a provider failure (`provider_error`, reason `protocol_error`),
+not an empty answer. Other sources' answered rows are retained. Recognised
+authentication refusals retain their existing handling.
+
 Error `attempts` contains every registered source's line. `note` describes rows
 shown, accepted records, incomplete sources and the bounded-window caveat.
 It is for people; clients must not parse it as a protocol field.
@@ -394,6 +399,10 @@ Optional `source` (default and only supported source `zlibrary`), `limit`
 Rows have a ref only if upstream supplied sufficient download identity.
 `downloaded_at` appears only when supplied upstream. Ordering is provider order,
 not a promise of newest-first. Account history does not describe files on disk.
+An explicit unsuccessful Z-Library business reply returns `provider_error`
+(reason `protocol_error`), not an empty history. A successful empty reply
+still returns `rows: []`. Recognised authentication refusals retain their
+existing handling.
 
 ## Refs and cursors
 

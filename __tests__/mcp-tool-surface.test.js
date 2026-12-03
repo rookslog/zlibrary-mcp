@@ -536,3 +536,115 @@ test('lazy-v2 actual API/tool corruption is internal/no, issued after handoff, i
   expect(logins).toBe(1);
   expect(JSON.stringify(failed)).not.toContain('private-canary');
 });
+
+// This is the actual stderr contract emitted by Python main for a business failure.
+function rejectBusinessReply() {
+  throw Object.assign(new Error('Python exited with code 1'), {
+    exitCode: 1,
+    stderr: JSON.stringify({
+      error: 'EAPI request failed (ambiguous_status)',
+      type: 'RuntimeError',
+      details: { reason: 'protocol_error' },
+      diagnostics: {
+        failure_kind: 'ambiguous_status',
+        attempt: 1,
+        refresh_count: 0,
+        request_id: '12345678-1234-4123-8123-123456789012',
+      },
+    }),
+  });
+}
+
+test.each([
+  ['search', { query: 'Book', sources: ['zlibrary'] }],
+  ['get_history', {}],
+])('%s reports an unsuccessful business reply as a public failure', async (name, args) => {
+  run.mockImplementation(async () => rejectBusinessReply());
+  const reply = await client.callTool({ name, arguments: args });
+  expect(reply.isError).toBe(true);
+  expect(reply.structuredContent).not.toHaveProperty('rows');
+  expect(reply.structuredContent.error).toMatchObject({
+    code: 'provider_error',
+    detail: { reason: 'protocol_error' },
+    attempts: expect.arrayContaining([
+      expect.objectContaining({ source: 'zlibrary', reason: 'protocol_error' }),
+    ]),
+  });
+  expect(reply.structuredContent.error.attempts.find(a => a.source === 'zlibrary'))
+    .toMatchObject(name === 'search' ? { state: 'failed' } : { outcome: 'failed' });
+  expect(JSON.parse(reply.content[0].text)).toEqual(reply.structuredContent);
+  expect(run).toHaveBeenCalledTimes(1);
+});
+
+test('successful empty search and history are answered, not failures', async () => {
+  run.mockImplementation(async (_script, options) =>
+    encode(options.args[0] === 'search' ? { books: [] } : []),
+  );
+  const search = await client.callTool({
+    name: 'search', arguments: { query: 'Book', sources: ['zlibrary'] },
+  });
+  expect(search.isError).not.toBe(true);
+  expect(search.structuredContent).toMatchObject({
+    rows: [], all_answered: true, sources: { zlibrary: { state: 'empty', rows: 0 } },
+  });
+  const history = await client.callTool({ name: 'get_history', arguments: {} });
+  expect(history.isError).not.toBe(true);
+  expect(history.structuredContent.rows).toEqual([]);
+  expect(run).toHaveBeenCalledTimes(2);
+});
+
+test('mixed search retains other rows while marking the business failure as failed', async () => {
+  run.mockImplementation(async (_script, options) => {
+    if (options.args[0] === 'search') rejectBusinessReply();
+    return encode({ books: [{ ...book, source: 'libgen', title: 'Other book' }] });
+  });
+  const reply = await client.callTool({
+    name: 'search', arguments: { query: 'Book', sources: ['zlibrary', 'libgen'] },
+  });
+  expect(reply.isError).not.toBe(true);
+  expect(reply.structuredContent).toMatchObject({
+    rows: [expect.objectContaining({ source: 'libgen', title: 'Other book' })],
+    all_answered: false,
+    sources: {
+      zlibrary: { state: 'failed', reason: 'protocol_error' },
+      libgen: { state: 'rows', rows: 1 },
+    },
+  });
+  expect(run).toHaveBeenCalledTimes(2);
+});
+
+test('business failure in memory mode validates next call without refreshing or retrying', async () => {
+  process.env.ZLIBRARY_SESSION_MODE = 'memory';
+  process.env.ZLIBRARY_EMAIL = 'business-fixture@example.test';
+  const actions = [];
+  let fail = true;
+  run.mockImplementation(async (_script, _options, transport) => {
+    const input = transport.sessionInput;
+    actions.push(input.action);
+    const session = {
+      ...input,
+      domain: 'offline.example.test',
+      remix_userid: '7',
+      remix_userkey: 'fake-private-business-cookie',
+    };
+    if (input.action === 'login' || input.action === 'validate') {
+      transport.onSession(session);
+      return encode({ authenticated: true });
+    }
+    if (fail) {
+      transport.onSession({ ...session, validate_next: true });
+      rejectBusinessReply();
+    }
+    return encode([]);
+  });
+  const first = await client.callTool({ name: 'get_history', arguments: {} });
+  expect(first.isError).toBe(true);
+  expect(first.structuredContent.error.code).toBe('provider_error');
+  expect(actions).toEqual(['login', 'operation']);
+  expect(JSON.stringify(first)).not.toContain('fake-private-business-cookie');
+  fail = false;
+  const next = await client.callTool({ name: 'get_history', arguments: {} });
+  expect(next.isError).not.toBe(true);
+  expect(next.structuredContent.rows).toEqual([]);
+  expect(actions).toEqual(['login', 'operation', 'validate', 'operation']);
+});

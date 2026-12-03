@@ -46,10 +46,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Z-Library search and account history distinguish unsuccessful business
-  replies from successful empty results. Unknown business failures use the
-  existing provider error contract without exposing provider prose or refreshing
-  the session; mixed-source searches retain the other sources' rows.
+- Z-Library search and account history distinguish HTTP 200 business replies
+  with `success: 0` (or `false`), other than recognised authentication
+  refusals, from successful empty results.
+  These refusals are source failures (`provider_error`, reason `protocol_error`; a
+  well-formed refusal, not a malformed body) without exposing provider prose
+  or refreshing the session; ordinary non-200 HTTP errors still use
+  `http_error`, and recognised authentication refusals and block pages keep
+  their existing handling. Mixed-source searches retain the other sources' rows.
+  These refusals neither add to nor clear the EAPI circuit breaker's failure
+  count, and do not close an open circuit during a recovery probe.
 
 - Remaining caller budgets are rounded down to whole milliseconds before bridge
   dispatch; a nonpositive remainder stops the call. Metadata cancellation remains

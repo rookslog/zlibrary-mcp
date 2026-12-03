@@ -541,22 +541,35 @@ async def test_business_success_zero_signals_validation_on_private_channel(
     ],
 )
 @pytest.mark.parametrize(
-    "provider_error",
+    "payload",
     [
-        "Unknown expiry",
-        "fake-cookie-marker-1",
-        "fake-password-marker",
-        "reader@example.test",
-        pytest.param("untrusted\n" + "x" * 3000, id="oversized-unsafe"),
+        {"success": 0, "error": "Unknown expiry"},
+        {"success": 0, "error": "fake-cookie-marker-1"},
+        {"success": 0, "error": "fake-password-marker"},
+        {"success": 0, "error": "reader@example.test"},
+        pytest.param(
+            {"success": 0, "error": "untrusted\n" + "x" * 3000}, id="oversized-unsafe"
+        ),
+        pytest.param({"success": 0}, id="bare-zero"),
+        pytest.param({"success": False}, id="boolean-false"),
+        pytest.param(
+            {
+                "success": 0,
+                "error": "Unknown expiry",
+                "books": [{"id": "1", "title": "Book", "hash": "fake"}],
+            },
+            id="failed-with-rows",
+        ),
     ],
 )
 async def test_unsuccessful_business_reply_is_source_failure(
-    service, monkeypatch, capsys, caplog, operation, args, path, provider_error
+    service, monkeypatch, capsys, caplog, operation, args, path, payload
 ):
     await seed(service, monkeypatch)
     service["requests"].clear()
     service["updates"].clear()
-    service["operation"] = {"success": 0, "error": provider_error}
+    service["operation"] = payload
+    monkeypatch.setenv("ZLIBRARY_DIAGNOSTIC_ID", "12345678-1234-4123-8123-123456789012")
     monkeypatch.setattr(sys, "argv", ["python_bridge.py", operation, json.dumps(args)])
     with pytest.raises(SystemExit) as stopped:
         await python_bridge.main()
@@ -566,13 +579,24 @@ async def test_unsuccessful_business_reply_is_source_failure(
     line = output.err.strip().splitlines()[-1]
     assert len(line.encode()) <= 2048
     envelope = json.loads(line)
-    assert envelope["details"]["reason"] == "protocol_error"
-    assert envelope["diagnostics"]["failure_kind"] == "ambiguous_status"
+    # Keep this exact bridge contract in sync with rejectBusinessReply in
+    # mcp-tool-surface.test.js and the fixture in breaker-accounting.test.js.
+    assert envelope == {
+        "error": "EAPI request failed (ambiguous_status)",
+        "type": "RuntimeError",
+        "details": {"reason": "protocol_error"},
+        "diagnostics": {
+            "failure_kind": "ambiguous_status",
+            "attempt": 1,
+            "refresh_count": 0,
+            "request_id": "12345678-1234-4123-8123-123456789012",
+        },
+    }
     assert service["updates"][0]["validate_next"] is True
     assert service["logins"] == 1
     assert [request[1] for request in service["requests"]] == [path]
     for marker in (
-        provider_error,
+        *([payload["error"]] if "error" in payload else []),
         "untrusted",
         "fake-cookie-marker",
         "fake-password-marker",

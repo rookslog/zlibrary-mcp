@@ -613,6 +613,29 @@ test('mixed search retains other rows while marking the business failure as fail
   expect(run).toHaveBeenCalledTimes(2);
 });
 
+test('mixed search with an unsuccessful business reply and an empty source fails', async () => {
+  run.mockImplementation(async (_script, options) => {
+    if (options.args[0] === 'search') rejectBusinessReply();
+    return encode({ books: [] });
+  });
+  const reply = await client.callTool({
+    name: 'search', arguments: { query: 'Book', sources: ['zlibrary', 'libgen'] },
+  });
+  expect(reply.isError).toBe(true);
+  expect(reply.structuredContent).not.toHaveProperty('rows');
+  expect(reply.structuredContent.error).toMatchObject({
+    code: 'partial_failure',
+    attempts: expect.arrayContaining([
+      expect.objectContaining({
+        source: 'zlibrary', state: 'failed', reason: 'protocol_error',
+      }),
+      expect.objectContaining({ source: 'libgen', state: 'empty', rows: 0 }),
+    ]),
+  });
+  expect(JSON.parse(reply.content[0].text)).toEqual(reply.structuredContent);
+  expect(run).toHaveBeenCalledTimes(2);
+});
+
 test('business failure in memory mode validates next call without refreshing or retrying', async () => {
   process.env.ZLIBRARY_SESSION_MODE = 'memory';
   process.env.ZLIBRARY_EMAIL = 'business-fixture@example.test';

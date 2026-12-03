@@ -112,7 +112,8 @@ constraint-dependencies = [
     "pygments>=2.20.0",      # PYSEC-2026-2987, CVE-2026-4539 (transitive via pytest/rich)
     "python-dotenv>=1.2.2",  # PYSEC-2026-2270
     "requests>=2.33.0",      # CVE-2026-25645
-    "soupsieve>=2.8.4",      # PYSEC-2026-3071, PYSEC-2026-3072
+    "soupsieve>=4.0.0; python_full_version >= '3.11.5'",  # CVE-2026-126190..126193 (fixed releases need Python 3.11.5+)
+    "soupsieve>=2.10.0; python_full_version < '3.11.5'",  # PYSEC-2026-3071, PYSEC-2026-3072, CVE-2026-126192 (no later fix for these Pythons)
     "ujson>=5.13.0",         # PYSEC-2026-2293, PYSEC-2026-2294
     "urllib3>=2.8.0",        # PYSEC-2026-141, PYSEC-2026-142, PYSEC-2026-4175..4177
 ]

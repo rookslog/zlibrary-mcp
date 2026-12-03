@@ -1,7 +1,7 @@
 {
   "locks": {
     "package-lock.json": "029184cbac9c062fc465b507391d8433113dfac1914cc15c69a0a629a9c200a4",
-    "uv.lock": "9bfdd40be1c9c27bedddf4b10d9c0aa10a65e32c66493940362c80b983c5fe3f",
+    "uv.lock": "1805a2674866f32363469c936b73fa9d4b111654cce38153df730de3cc58d84e",
     "zlibrary/setup.cfg": "f6f87201a3f305d2d8be6e9edd7dba94f1add456e99e6e5a1692f9e1062d185e"
   },
   "components": [
@@ -1549,16 +1549,31 @@
     {
       "kind": "Python",
       "name": "soupsieve",
-      "version": "2.9.1",
+      "version": "2.10",
       "location": "soupsieve",
-      "lock_version": "2.9.1",
+      "lock_version": "2.10",
+      "license": "MIT",
+      "origin": {
+        "url": "https://files.pythonhosted.org/packages/66/87/5ed59e1d0290564e2027ed066c52b059892c4637741337fc0967183c8d4d/soupsieve-2.10-py3-none-any.whl",
+        "sha256": "sha256:8596eb8967d744174820280fa62b4542a2e955bfaccca73ed8a13c6eb8e9b502"
+      },
+      "notices": {
+        "soupsieve-2.10.dist-info/licenses/LICENSE.md": "MIT License\n\nCopyright (c) 2018 - 2026 Isaac Muse <isaacmuse@gmail.com>\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+      }
+    },
+    {
+      "kind": "Python",
+      "name": "soupsieve",
+      "version": "4.1.4",
+      "location": "soupsieve",
+      "lock_version": "4.1.4",
       "license": "MIT",
       "origin": {
         "source": "installed .dist-info and package notices",
-        "metadata_sha256": "c8a253e87b84ec9bc23f6beb8c212005fea0e6fd689f288b2afe44fef4fbf5b5"
+        "metadata_sha256": "cce89e66092a56ffca43bdf86680f31c45e3e44589dc53e1c7e83af11b2bf950"
       },
       "notices": {
-        "soupsieve-2.9.1.dist-info/licenses/LICENSE.md": "MIT License\n\nCopyright (c) 2018 - 2026 Isaac Muse <isaacmuse@gmail.com>\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+        "soupsieve-4.1.4.dist-info/licenses/LICENSE.md": "MIT License\n\nCopyright (c) 2018 - 2026 Isaac Muse <isaacmuse@gmail.com>\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
       }
     },
     {

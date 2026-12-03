@@ -46,6 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Z-Library downloads now refuse recognisable HTML bodies before publication
+  or receipt completion, regardless of content type. The failure is a
+  provider protocol error; there is no automatic retry.
+
 - Remaining caller budgets are rounded down to whole milliseconds before bridge
   dispatch; a nonpositive remainder stops the call. Metadata cancellation remains
   cancellation and starts no provider work.

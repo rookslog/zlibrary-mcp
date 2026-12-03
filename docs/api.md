@@ -217,6 +217,13 @@ evidence. The server never substitutes one, retries on another source, or
 treats matching catalogue MD5 as receipt identity. The caller chooses any new
 copy explicitly. Existing receipt identity and refusal rules apply unchanged.
 
+Fresh Z-Library transfers reject recognisable leading HTML pages as
+`provider_error` (`detail.reason: protocol_error`), even if the response
+claims to be a document. This bounded byte-signature check ignores the declared
+content type, does not validate document structure or catalogue MD5, and
+does not retry. A refused transfer leaves no published document or complete
+receipt; the initial intent may remain.
+
 `transfer_skipped` means this call read the receipt and hashed the current
 published bytes without contacting a provider. `reused` means a transfer occurred
 but an identical existing file was adopted; quota may have been counted.

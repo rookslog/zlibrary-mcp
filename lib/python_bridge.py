@@ -89,6 +89,10 @@ if zlibrary_src_path not in sys.path:
 from zlibrary.eapi import (
     EAPIClient,
     EAPIAuthenticationError,
+    HTMLDownloadError,
+    DOWNLOAD_SIGNATURE_BYTES,
+    signature_probe as _signature_probe,
+    looks_like_html as _looks_like_html,
     NonJSONResponseError,
     DiamWallError,
     RedirectRefusedError,
@@ -1149,22 +1153,6 @@ def _response_extension(
     return "", ""
 
 
-def _signature_probe(signature: bytes) -> bytes:
-    """Strip a UTF-8 BOM and leading whitespace for content classification."""
-    return signature.removeprefix(b"\xef\xbb\xbf").lstrip()
-
-
-def _looks_like_html(signature: bytes) -> bool:
-    """Recognize common leading HTML shapes independent of response headers."""
-    probe = _signature_probe(signature).lower()
-    return bool(
-        re.match(
-            rb"^(?:<!doctype\s+html|<html(?:\s|>)|<head(?:\s|>)|<body(?:\s|>)|<script(?:\s|>)|<!--)",
-            probe,
-        )
-    )
-
-
 def _signature_extension(signature: bytes) -> tuple[str, str]:
     """Classify supported document bytes without trusting names or MIME.
 
@@ -1627,8 +1615,10 @@ async def _download_url_to_file(
                 with open(attempt_path, "rb") as handle:
                     while chunk := handle.read(65536):
                         digest.update(chunk)
-                        if len(signature) < 4096:
-                            signature.extend(chunk[: 4096 - len(signature)])
+                        if len(signature) < DOWNLOAD_SIGNATURE_BYTES:
+                            signature.extend(
+                                chunk[: DOWNLOAD_SIGNATURE_BYTES - len(signature)]
+                            )
                         await asyncio.sleep(0)
                 if _looks_like_html(bytes(signature)):
                     raise ProviderResponseError(
@@ -2130,6 +2120,13 @@ async def download_book(
                 result["quota_estimate"] = quota_estimate
         return result
 
+    except HTMLDownloadError:
+        raise ProviderResponseError(
+            "zlibrary",
+            eapi_provenance["host"] or "",
+            "Download returned an HTML body",
+            reason="protocol_error",
+        ) from None
     except Exception as e:
         identifier = book_details.get("id") or book_details.get("md5") or "unknown"
         logger.exception(f"Error in download_book for {identifier}")

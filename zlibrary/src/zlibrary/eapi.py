@@ -70,6 +70,10 @@ class NonJSONResponseError(RuntimeError):
     """Wall-like reply without JSON; eligible for same-cookie domain recovery."""
 
 
+class HTMLDownloadError(RuntimeError):
+    """A document transfer returned a recognizable HTML page."""
+
+
 class RedirectRefusedError(httpx.RequestError):
     """A host failure, not an authentication verdict. Contains no request/URL."""
 
@@ -302,6 +306,23 @@ _CD_EXTENDED = re.compile(r"filename\*\s*=\s*UTF-8''([^;\s]+)", re.IGNORECASE)
 _CD_QUOTED = re.compile(r'filename\s*=\s*"([^"]*)"', re.IGNORECASE)
 _CD_BARE = re.compile(r'filename\s*=\s*([^;"\s]+)', re.IGNORECASE)
 _DOWNLOAD_STAGING_PREFIX = ".zlibrary-eapi-"
+DOWNLOAD_SIGNATURE_BYTES = 4096
+
+
+def signature_probe(signature: bytes) -> bytes:
+    """Strip a UTF-8 BOM and leading whitespace for content classification."""
+    return signature.removeprefix(b"\xef\xbb\xbf").lstrip()
+
+
+def looks_like_html(signature: bytes) -> bool:
+    """Recognize common leading HTML shapes independent of response headers."""
+    probe = signature_probe(signature).lower()
+    return bool(
+        re.match(
+            rb"^(?:<!doctype\s+html|<html(?:\s|>)|<head(?:\s|>)|<body(?:\s|>)|<script(?:\s|>)|<!--)",
+            probe,
+        )
+    )
 
 
 def filename_from_content_disposition(header: str) -> Optional[str]:
@@ -543,7 +564,7 @@ class EAPIClient:
 
         Raises:
             httpx.HTTPStatusError: On HTTP errors
-            RuntimeError: If no download link or empty response
+            RuntimeError: If no download link, empty response or recognizable HTML body
         """
         # Get download link from EAPI
         dl_resp = await self.get_download_link(book_id, book_hash)
@@ -619,6 +640,11 @@ class EAPIClient:
 
             if staging_path.stat().st_size == 0:
                 raise RuntimeError(f"Download produced empty file for book {book_id}")
+
+            with staging_path.open("rb") as staged:
+                signature = staged.read(DOWNLOAD_SIGNATURE_BYTES)
+            if looks_like_html(signature):
+                raise HTMLDownloadError("Download returned an HTML body")
 
             os.replace(staging_path, output_path)
             staging_path = None

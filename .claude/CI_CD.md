@@ -42,7 +42,7 @@ This project uses GitHub Actions for CI and Husky + lint-staged for local pre-co
 Runs the full test suite:
 1. Checkout code
 2. Setup Node.js 18 + UV
-3. `npm ci` + `uv sync` (install dependencies)
+3. `npm ci` + `uv sync --frozen` (install dependencies)
 4. `npm run build` (TypeScript compilation)
 5. `node --experimental-vm-modules node_modules/jest/bin/jest.js` (Node.js tests)
 6. `uv run pytest` (Python tests)
@@ -51,7 +51,7 @@ Runs the full test suite:
 Runs security auditing:
 1. Checkout code
 2. Setup Node.js 18 + UV
-3. `npm ci` + `uv sync`
+3. `npm ci` + `uv sync --frozen`
 4. `npm audit --omit=dev --audit-level=high` (Node.js dependency audit)
 5. `uv run pip-audit || true` (Python dependency audit; `|| true` because vendored zlibrary fork may trigger false positives)
 

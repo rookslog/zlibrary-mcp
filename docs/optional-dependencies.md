@@ -5,7 +5,7 @@ and their optional extras have been removed, not hidden behind a flag.
 
 | Installation | Command | Includes |
 |---|---|---|
-| End user | `uv sync --no-dev` | Search, metadata, original-file download |
+| End user | `uv sync --frozen --no-dev` | Search, metadata, original-file download |
 | Contributor | `bash setup-uv.sh` | Core plus test/lint tools in the dev group |
 | Deployment | `bash setup-uv.sh --deploy` | Same core as end users |
 

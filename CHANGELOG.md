@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Documented and scripted install steps now run `uv sync --frozen`, including
+  `setup-uv.sh --no-dev` and `--deploy`, so they install the versions pinned in
+  `uv.lock` instead of re-resolving dependencies.
 - The first command-line argument must name `login`, `status`, `logout`, or `mcp`;
   unrecognized commands now exit with an option error instead of starting MCP.
 - Requests carrying EAPI credentials, legacy session cookies or Anna's fast-download

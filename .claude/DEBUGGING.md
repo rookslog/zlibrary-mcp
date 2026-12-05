@@ -28,7 +28,7 @@ if [ -d ".venv" ]; then
     echo "✅ Virtual environment exists"
     echo "Python in venv: $(.venv/bin/python --version)"
 else
-    echo "❌ Virtual environment missing - run 'uv sync'"
+    echo "❌ Virtual environment missing - run 'uv sync --frozen'"
 fi
 
 # Check environment variables
@@ -121,7 +121,7 @@ uv pip list | grep -E "zlibrary|httpx|beautifulsoup4"
 # Recreate venv with UV
 rm -rf .venv/
 bash setup-uv.sh
-# Or: uv sync
+# Or: uv sync --frozen
 ```
 
 ### Issue: Z-Library Authentication Fails

@@ -147,4 +147,4 @@ index-url = "https://pypi.org/simple"
 # - All transitive dependencies handled automatically
 # - uv.lock will be generated on first: uv sync
 # - To add deps: uv add package-name
-# - End-user acquisition setup: uv sync --no-dev
+# - End-user acquisition setup: uv sync --frozen --no-dev

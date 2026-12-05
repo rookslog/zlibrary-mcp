@@ -93,16 +93,16 @@ describe('distribution boundaries', () => {
   });
 
   test('setup keeps end-user core separate from the contributor dev group', () => {
-    expect(runSetupUv(['--no-dev'])).toMatchObject({ status: 0, calls: 'sync --no-dev' });
+    expect(runSetupUv(['--no-dev'])).toMatchObject({ status: 0, calls: 'sync --frozen --no-dev' });
     // Contributor tools do not require a processing stack.
     expect(runSetupUv([])).toMatchObject({ status: 0, calls: 'sync --group dev' });
     // Deployment and end-user runtime dependencies match.
-    expect(runSetupUv(['--deploy'])).toMatchObject({ status: 0, calls: 'sync --no-dev' });
+    expect(runSetupUv(['--deploy'])).toMatchObject({ status: 0, calls: 'sync --frozen --no-dev' });
   });
 
   test.each([[3, 10], [3, 15]])('setup admits Python %i.%i without sort -V', (major, minor) => {
     expect(runSetupUv(['--no-dev'], { pythonVersion: [major, minor], uvVersion: '0.4.27' }))
-      .toMatchObject({ status: 0, calls: 'sync --no-dev' });
+      .toMatchObject({ status: 0, calls: 'sync --frozen --no-dev' });
   });
 
   test('setup refuses Python 3.9 before dependency installation with the existing diagnostic', () => {
@@ -143,7 +143,7 @@ describe('distribution boundaries', () => {
     );
 
     expect(venvManager).toContain('bash setup-uv.sh --no-dev');
-    expect(venvManager).toContain('uv sync --no-dev');
+    expect(venvManager).toContain('uv sync --frozen --no-dev');
 
     // Scoped to the two thrown messages, not to the file. A doc comment may
     // legitimately mention bare `uv sync` as the contributor variant; what must
@@ -153,7 +153,7 @@ describe('distribution boundaries', () => {
       .filter((line) => /^\s*[`'].{0,8}uv sync/.test(line));
     expect(thrownLines.length).toBeGreaterThan(0);
     for (const line of thrownLines) {
-      expect(line).toMatch(/uv sync --no-dev/);
+      expect(line).toMatch(/uv sync --frozen --no-dev/);
     }
   });
 
@@ -195,7 +195,7 @@ describe('distribution boundaries', () => {
     );
 
     expect(systemWide).toContain('bash setup-uv.sh --no-dev');
-    expect(troubleshooting).toContain('uv sync --no-dev');
+    expect(troubleshooting).toContain('uv sync --frozen --no-dev');
     expect(troubleshooting).not.toMatch(/--extra (rag|scholar)/);
     expect(troubleshooting).toContain('bash setup-uv.sh');
     expect(troubleshooting).not.toContain('uv sync --group dev`');

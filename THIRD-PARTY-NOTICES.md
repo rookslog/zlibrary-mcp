@@ -5039,13 +5039,13 @@ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-## Python: libgen-api-enhanced 1.3
+## Python: libgen-api-enhanced 1.4
 
 Location: `libgen-api-enhanced`
 
 Declared licence: MIT
 
-### libgen_api_enhanced-1.3.dist-info/licenses/LICENSE
+### libgen_api_enhanced-1.4.dist-info/licenses/LICENSE
 
 ```text
 MIT License

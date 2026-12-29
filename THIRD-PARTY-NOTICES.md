@@ -9125,13 +9125,13 @@ OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
 PERFORMANCE OF THIS SOFTWARE.
 ```
 
-## Python: ujson 5.13.0
+## Python: ujson 6.1.0
 
 Location: `ujson`
 
 Declared licence: BSD-3-Clause AND TCL
 
-### sdist/ujson-5.13.0/src/ujson/deps/double-conversion/AUTHORS
+### sdist/ujson-6.1.0/src/ujson/deps/double-conversion/AUTHORS
 
 ```text
 # Below is a list of people and organizations that have contributed
@@ -9152,7 +9152,7 @@ Colin Hirsch <github@colin-hirsch.net>
 Zhenyi Peng <zhenyipeng@tencent.com>
 ```
 
-### sdist/ujson-5.13.0/src/ujson/deps/double-conversion/COPYING
+### sdist/ujson-6.1.0/src/ujson/deps/double-conversion/COPYING
 
 ```text
 Copyright 2006-2011, the V8 project authors. All rights reserved.
@@ -9183,7 +9183,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### sdist/ujson-5.13.0/src/ujson/deps/double-conversion/LICENSE
+### sdist/ujson-6.1.0/src/ujson/deps/double-conversion/LICENSE
 
 ```text
 Copyright 2006-2011, the V8 project authors. All rights reserved.
@@ -9214,7 +9214,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### ujson-5.13.0.dist-info/licenses/LICENSE.txt
+### ujson-6.1.0.dist-info/licenses/LICENSE.txt
 
 ```text
 Developed by ESN, an Electronic Arts Inc. studio.

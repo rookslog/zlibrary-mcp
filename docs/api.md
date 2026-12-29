@@ -77,6 +77,15 @@ current public LibGen registration remains locally searchable.
 | None answered, at least two in intent | `all_sources_failed` |
 | Caller cancelled | `cancelled` |
 
+An HTTP 200 Z-Library reply with `success: 0` (or `false`), other than a
+recognised authentication refusal, is a provider failure (`provider_error`,
+reason `protocol_error`), not an empty answer:
+here the provider refused the operation in a well-formed reply, not a
+malformed body. The same business reply with an ordinary non-200 HTTP error
+status returns `provider_error` with reason `http_error`. Recognised
+authentication refusals and block pages retain their existing handling.
+Other sources' answered rows are retained.
+
 Error `attempts` contains every registered source's line. `note` describes rows
 shown, accepted records, incomplete sources and the bounded-window caveat.
 It is for people; clients must not parse it as a protocol field.
@@ -147,8 +156,10 @@ strings in that domain, or a leading four-digit year with a recognized
 English/French/Italian/Spanish/German/Portuguese month, season or quarter,
 optionally a day 1–31 (`2014 Juin`, `2001 Spring`, `2001 Q4`). Ranges, two-year
 strings, circa/unlisted suffixes, zero and sub-1000 values remain unknown.
-Readable dates appear as parsed public years. Existing numeric conversion on
-non-year legacy detail/history paths remains unchanged.
+The local check uses the raw catalogue year, not its numeric display
+conversion: for example, `"2e3"` and `"2000.0"` remain unknown to the filter.
+Readable dates appear as parsed public years. Existing numeric display
+conversion is unchanged, including on searches without a year filter.
 
 ## get_book
 
@@ -216,6 +227,27 @@ Returns `path`, `bytes`, `source`, `reused`, `transfer_skipped`, `verified: "sha
 evidence. The server never substitutes one, retries on another source, or
 treats matching catalogue MD5 as receipt identity. The caller chooses any new
 copy explicitly. Existing receipt identity and refusal rules apply unchanged.
+
+Fresh Z-Library transfers reject a body as `provider_error`
+(`detail.reason: protocol_error`) if its first non-whitespace bytes within the
+first 4,096 bytes (after an optional UTF-8 BOM) match, case-insensitively,
+`<!doctype` followed by whitespace and `html`, or `<html`, `<head`,
+`<body` or `<script` followed by whitespace or `>`. A leading `<!--`
+also causes refusal unless one or more complete comments followed only by
+whitespace lead directly to the case-sensitive `<FictionBook` root name
+followed by whitespace or `>` within that window. A text file opening with a
+comment is therefore refused regardless of its declared format, except for
+that FictionBook signature. The shared LibGen/Anna's transfer path uses the
+same byte check, now accepting previously refused comment-led FictionBook
+files subject to catalogue MD5 matching (and retaining its separate HTML
+content-type refusal).
+
+This is a check for recognisable leading HTML only, regardless of declared
+content type; it does not detect HTML fragments lacking the listed leading
+markers, XHTML pages starting with an XML declaration, or non-HTML error bodies.
+The byte check does not validate document structure or catalogue MD5.
+Z-Library does not retry this refusal; no document or complete receipt is
+published, though the initial intent may remain.
 
 `transfer_skipped` means this call read the receipt and hashed the current
 published bytes without contacting a provider. `reused` means a transfer occurred
@@ -394,6 +426,14 @@ Optional `source` (default and only supported source `zlibrary`), `limit`
 Rows have a ref only if upstream supplied sufficient download identity.
 `downloaded_at` appears only when supplied upstream. Ordering is provider order,
 not a promise of newest-first. Account history does not describe files on disk.
+An HTTP 200 Z-Library reply with `success: 0` (or `false`), other than a
+recognised authentication refusal, returns `provider_error` (reason
+`protocol_error`), not an empty history: here the
+provider refused the operation in a well-formed reply, not a malformed body.
+The same business reply with an ordinary non-200 HTTP error status returns
+`provider_error` with reason `http_error`. Recognised authentication refusals
+and block pages retain their existing handling. A successful empty reply
+still returns `rows: []`.
 
 ## Refs and cursors
 

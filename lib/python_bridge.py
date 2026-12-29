@@ -550,6 +550,226 @@ def _safe_diagnostic(value):
     return visit(value)
 
 
+# Match parseBridgeErrorEnvelope in src/lib/python-bridge.ts. The runner also
+# retains only a bounded stderr tail. Keep the existing JSON bytes when possible.
+_BRIDGE_FAILURE_MAX_BYTES = 2048
+
+
+def _encode_bridge_failure(info):
+    """Compact non-EAPI diagnostics while retaining structured evidence."""
+
+    def fits(value):
+        return len(value.encode("utf-8")) <= _BRIDGE_FAILURE_MAX_BYTES
+
+    def compact(value):
+        return json.dumps(value, separators=(",", ":"))
+
+    encoded = json.dumps(info)
+    if fits(encoded):
+        return encoded
+
+    def http_token(value):
+        detail = value.get("detail")
+        if (
+            value.get("reason") == "http_error"
+            and isinstance(detail, str)
+            and re.fullmatch(r"HTTP [1-5][0-9]{2}", detail)
+        ):
+            return detail
+        return None
+
+    def safe_host(host):
+        # Same bounded hostname/marker vocabulary as auth-diagnostics.ts.
+        from ipaddress import IPv6Address
+
+        if isinstance(host, str) and len(host) <= 253:
+            if re.fullmatch(r"[A-Za-z0-9.-]+|<missing>|<invalid>", host):
+                return host
+            if re.fullmatch(r"[0-9A-Fa-f:.]+", host) and ":" in host:
+                try:
+                    IPv6Address(host)
+                    return host
+                except ValueError:
+                    pass
+        return "<invalid>"
+
+    def without_prose(value):
+        if not isinstance(value, dict):
+            return {}
+        result = {
+            key: val for key, val in value.items() if key not in ("detail", "message")
+        }
+        token = http_token(value)
+        if token is not None:
+            result["detail"] = token
+        if "host" in result:
+            result["host"] = safe_host(result["host"])
+        return result
+
+    def transient(failure):
+        # Keep in step with transientDetail in src/lib/retry-manager.ts; the
+        # cross-language classifier test checks both sole and mixed witnesses.
+        reason = failure.get("reason")
+        if reason == "http_error":
+            status = failure.get("status_code")
+            token = http_token(failure)
+            if status is None and token is not None:
+                status = int(token[5:])
+            return type(status) in (int, float) and (
+                status in (408, 429) or (500 <= status <= 599 and status % 1 == 0)
+            )
+        return reason in (
+            "dns_failure",
+            "dns_timeout",
+            "connect_timeout",
+            "connect_refused",
+            "connect_error",
+            "read_timeout",
+            "search_timeout",
+            "integrity_mismatch",
+            "partial_transfer",
+        )
+
+    # The parser requires a string error. Replace, rather than slice, the
+    # already-redacted diagnostic values so no redaction marker can be split.
+    info = {**info, "error": "Bridge failure (diagnostic text omitted)"}
+    details = info.get("details")
+    failures = []
+    required = set()
+    if isinstance(details, dict):
+        details = without_prose(details)
+        info["details"] = details
+        if isinstance(details.get("failures"), list):
+            failures = [without_prose(failure) for failure in details["failures"]]
+            details["failures"] = failures
+
+    encoded = compact(info)
+    if fits(encoded):
+        return encoded
+
+    if failures:
+        # tool-errors.ts prefers the first integrity verdict, otherwise the
+        # last child. retry-manager.ts needs at least one transient witness.
+        # python-bridge.ts also exports all-child permanent/configuration
+        # predicates; retain a counterexample whenever either is false.
+        required = {len(failures) - 1}
+
+        def reserve(predicate):
+            if any(predicate(failures[index]) for index in required):
+                return
+            for index, failure in enumerate(failures):
+                if predicate(failure):
+                    required.add(index)
+                    return
+
+        for index, failure in enumerate(failures):
+            if failure.get("reason") == "integrity_mismatch":
+                required.add(index)
+                break
+
+        def non_permanent(failure):
+            return failure.get("reason") not in (
+                "configuration_error",
+                "quota_exhausted",
+            )
+
+        def non_configuration(failure):
+            return failure.get("reason") != "configuration_error"
+
+        reserve(transient)
+        reserve(non_permanent)
+        reserve(non_configuration)
+
+        def select(indices):
+            details["failures"] = [failures[index] for index in sorted(indices)]
+            details["omitted_failures"] = len(failures) - len(indices)
+            return compact(info)
+
+        selected = required.copy()
+        encoded = select(selected)
+        if fits(encoded):
+            for index in range(len(failures)):
+                if index in selected:
+                    continue
+                candidate = selected | {index}
+                candidate_encoded = select(candidate)
+                if fits(candidate_encoded):
+                    selected = candidate
+                    encoded = candidate_encoded
+            if fits(encoded):
+                return encoded
+
+    # Last resort: drop attribution hosts, operation labels, other auxiliary
+    # fields and optional attempts, keeping only bounded classifier evidence.
+    # The real SourceError schema has flat children with closed reason/provider
+    # codes. Even an abnormally large structured value must not break the bound.
+    def classification_fields(value):
+        result = {}
+        reason = value.get("reason")
+        if isinstance(reason, str):
+            # Keep the presence of a string reason: it overrides child
+            # quantification in python-bridge.ts even if unrecognized.
+            result["reason"] = (
+                reason if re.fullmatch(r"[a-z_]{1,64}", reason) else "unknown"
+            )
+        if value.get("provider") in (
+            "libgen",
+            "annas",
+            "annas_archive",
+            "auto",
+            "zlibrary",
+        ):
+            result["provider"] = value["provider"]
+        for key in ("request_issued", "destination_occupied"):
+            if type(value.get(key)) is bool:
+                result[key] = value[key]
+        if value.get("variable") in (
+            "PYTHON_BRIDGE_TIMEOUT",
+            "PYTHON_BRIDGE_LONG_TIMEOUT",
+        ):
+            result["variable"] = value["variable"]
+        token = http_token(value)
+        if token is not None:
+            result["detail"] = token
+        status = value.get("status_code")
+        if status is not None:
+            # An invalid non-null status overrides the token on the Node side.
+            result["status_code"] = (
+                status
+                if type(status) in (int, float)
+                and 100 <= status <= 599
+                and status % 1 == 0
+                else False
+            )
+        return result
+
+    minimal = {"error": info["error"], "type": info.get("type", "BridgeError")}
+    if isinstance(details, dict):
+        minimal["details"] = classification_fields(details)
+        if isinstance(details.get("failures"), list):
+            minimal["details"]["failures"] = [
+                classification_fields(failures[index]) for index in sorted(required)
+            ]
+            minimal["details"]["omitted_failures"] = len(failures) - len(required)
+    if type(info.get("status_code")) is int and 100 <= info["status_code"] <= 599:
+        minimal["status_code"] = info["status_code"]
+    if "redirect_host" in info:
+        minimal["redirect_host"] = safe_host(info["redirect_host"])
+    encoded = compact(minimal)
+    if fits(encoded):
+        return encoded
+    # Only an unbounded exception type can remain large after projection.
+    # Replace the type whole as a final guard, then drop auxiliary details if
+    # needed rather than ever emit a line the parser would reject.
+    minimal["type"] = "BridgeError"
+    encoded = compact(minimal)
+    if fits(encoded):
+        return encoded
+    encoded = compact({"error": info["error"], "type": "BridgeError"})
+    assert fits(encoded)
+    return encoded
+
+
 def _safe_eapi_details(detail):
     """Retain closed control/source evidence, never hostnames or provider prose."""
     from lib.sources.errors import REASON_TEXT
@@ -2620,7 +2840,9 @@ async def main():
             print(encode_failure(error_info, mcp=True))
         else:
             print(
-                encode_failure(error_info) if diagnostics else json.dumps(error_info),
+                encode_failure(error_info)
+                if diagnostics
+                else _encode_bridge_failure(error_info),
                 file=sys.stderr,
             )
             sys.exit(1)

@@ -95,7 +95,7 @@ Create or edit `.mcp.json` in your project root:
 cd ~/mcp-servers/zlibrary-mcp
 git pull origin master
 npm install  # If dependencies changed
-uv sync      # Keep the Python environment in sync too
+uv sync --frozen # Keep the Python environment in sync too
 npm run build
 # Restart each MCP client so it launches the updated server.
 ```

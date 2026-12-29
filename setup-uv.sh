@@ -75,11 +75,11 @@ case "${1:-}" in
         SETUP_TIER="core and contributor development tools"
         ;;
     --no-dev)
-        SYNC_ARGS=(sync --no-dev)
+        SYNC_ARGS=(sync --frozen --no-dev)
         SETUP_TIER="lightweight end-user core"
         ;;
     --deploy)
-        SYNC_ARGS=(sync --no-dev)
+        SYNC_ARGS=(sync --frozen --no-dev)
         SETUP_TIER="end-user core for deployments"
         ;;
     *)
@@ -97,7 +97,7 @@ echo "   This will:"
 echo "   - Create .venv/ directory"
 echo "   - Install $SETUP_TIER from pyproject.toml"
 echo "   - Install vendored zlibrary as editable"
-echo "   - Generate uv.lock for reproducibility"
+echo "   - Install the versions pinned in uv.lock"
 echo ""
 
 uv "${SYNC_ARGS[@]}"

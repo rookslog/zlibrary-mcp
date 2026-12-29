@@ -190,7 +190,7 @@ establish live provider availability; see [README, Development](../README.md#dev
 
 ```bash
 # Setup
-bash setup-uv.sh         # UV-based Python setup (or: uv sync)
+bash setup-uv.sh         # UV-based Python setup (or: uv sync --frozen)
 npm install              # Node.js deps
 npm run build            # Build TypeScript (validates Python file paths)
 

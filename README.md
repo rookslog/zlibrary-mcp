@@ -332,7 +332,7 @@ this does not waive provider rate limits or enable automatic retry.
 git clone https://github.com/rookslog/zlibrary-mcp.git
 cd zlibrary-mcp
 npm install
-uv sync
+uv sync --frozen
 npm run build
 ```
 

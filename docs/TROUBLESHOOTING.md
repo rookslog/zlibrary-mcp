@@ -55,19 +55,19 @@ with the working tree.
 ### Solution
 
 ```bash
-uv sync --no-dev
+uv sync --frozen --no-dev
 .venv/bin/python -c "from zlibrary import Extension; print('OK')"
 ```
 
 If you **moved the project directory**, `.venv/` moves with it (it is project-local),
-but run `uv sync --no-dev` once from the new location to be safe, and update any
+but run `uv sync --frozen --no-dev` once from the new location to be safe, and update any
 absolute paths in your clients' `.mcp.json`.
 
 ### Which UV sync command should I use?
 
 | Need | Command |
 |---|---|
-| Search, metadata, and downloads | `uv sync --no-dev` |
+| Search, metadata, and downloads | `uv sync --frozen --no-dev` |
 | Contributor test and lint tools | `bash setup-uv.sh` |
 
 Text processing is removed from 2.0, not an optional install tier. See

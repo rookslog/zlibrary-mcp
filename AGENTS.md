@@ -21,7 +21,7 @@ side uses **uv, never pip**.
 
 ```bash
 npm install          # Node deps
-uv sync              # Python deps into .venv/ (or: bash setup-uv.sh)
+uv sync --frozen     # Python deps into .venv/ (or: bash setup-uv.sh)
 npm run build        # tsc + validates that every Python bridge file exists
 ```
 

@@ -139,7 +139,7 @@ jobs:
         with:
           lfs: false
       - uses: astral-sh/setup-uv@v7
-      - run: uv sync --no-dev
+      - run: uv sync --frozen --no-dev
       - name: Check optional imports and core-only bridge behavior
         run: .venv/bin/python scripts/check_optional_imports.py --core-smoke
 

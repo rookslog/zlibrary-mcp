@@ -18,7 +18,7 @@ runs:
     - uses: astral-sh/setup-uv@v4
     - run: npm ci
       shell: bash
-    - run: uv sync
+    - run: uv sync --frozen
       shell: bash
     - run: npm run build
       shell: bash

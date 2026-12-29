@@ -13,7 +13,7 @@ WORKDIR /app
 # Python dependencies first (cached layer)
 COPY pyproject.toml uv.lock ./
 COPY zlibrary/ ./zlibrary/
-RUN uv sync --no-dev
+RUN uv sync --frozen --no-dev
 
 # Copy Python bridge scripts (needed at runtime, not during uv sync)
 COPY lib/ ./lib/

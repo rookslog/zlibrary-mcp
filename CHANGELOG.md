@@ -46,6 +46,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Z-Library downloads now refuse recognisable leading HTML before publication
+  or receipt completion, regardless of content type: within the first 4,096
+  bytes, after an optional UTF-8 BOM and leading whitespace, a case-insensitive
+  `<!doctype` followed by whitespace and `html`, or `<html`, `<head`,
+  `<body` or `<script` followed by whitespace or `>`. A leading comment
+  also causes refusal unless complete leading comments and whitespace are
+  followed directly by the case-sensitive `<FictionBook` root name followed
+  by whitespace or `>` within that window. This refuses comment-led text in
+  every format except for the FictionBook signature. The same byte check
+  applies to shared LibGen/Anna's transfers, which now accept comment-led
+  FictionBook files (previously refused) subject to catalogue MD5 matching.
+  This is not general document validation; Z-Library reports a provider
+  protocol error without automatic retry.
 - Z-Library search and account history distinguish HTTP 200 business replies
   with `success: 0` (or `false`), other than recognised authentication
   refusals, from successful empty results.

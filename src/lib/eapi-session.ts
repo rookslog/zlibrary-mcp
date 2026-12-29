@@ -68,8 +68,16 @@ function loginCause(error: any): string {
   if (typeof token === 'string' && /^[A-Za-z0-9 .#-]{1,64}$/.test(token)) cause += `: ${token}`;
   return cause;
 }
+function isDeadline(signal: AbortSignal): boolean {
+  // A comparison cut remains cancellation even through a tagged signal wrapper.
+  return (
+    signal.reason !== 'search_cut' &&
+    signal.reason?.reason !== 'search_cut' &&
+    signal.reason?.name === 'TimeoutError'
+  );
+}
 function deadlineError(signal: AbortSignal): BridgeTimeoutError {
-  const timedOut = signal.reason?.name === 'TimeoutError';
+  const timedOut = isDeadline(signal);
   return new BridgeTimeoutError(timedOut ? 'EAPI call deadline exceeded' : 'EAPI call aborted', {
     reason: timedOut ? 'timeout' : 'aborted',
   });
@@ -94,6 +102,20 @@ export class EapiSessionOwner {
   private validationEpoch = 0;
   private validatedEpoch = 0;
   private loginFailures = new Map<string, LoginFailure>();
+
+  /** Read-only admission view: no identity switch, login, validation or reset. */
+  admission(identity: string): { admission: 'open' | 'backoff'; admissionRetryAfterS?: number } {
+    const retryAt = this.loginFailures.get(identity)?.retryAt ?? 0;
+    return retryAt > Date.now()
+      ? { admission: 'backoff', admissionRetryAfterS: (retryAt - Date.now()) / 1000 }
+      : { admission: 'open' };
+  }
+
+  /** Observe this identity's refusal without selecting a session generation. */
+  refusal(identity: string): PythonBridgeError | undefined {
+    const failure = this.loginFailures.get(identity);
+    return failure && failure.retryAt > Date.now() ? this.backoffError(failure) : undefined;
+  }
 
   generationFor(identity: string): number {
     if (identity !== this.identity) {
@@ -191,7 +213,12 @@ export class EapiSessionOwner {
     const remaining = Math.max(0, state.retryAt - Date.now());
     return new PythonBridgeError(
       `${state.cause}; next attempt allowed in ${Math.ceil(remaining / 1000)} s`,
-      { reason: 'auth_backoff', retryAfterMs: remaining, diagnostics: state.diagnostics },
+      {
+        reason: 'auth_backoff',
+        retryAfterMs: remaining,
+        diagnostics: state.diagnostics,
+        details: { reason: 'auth_backoff', request_issued: false },
+      },
       false,
     );
   }
@@ -242,7 +269,7 @@ export class EapiSessionOwner {
           })
           .catch((error) => {
             if (leaderSignal.aborted) {
-              if (leaderSignal.reason?.name === 'TimeoutError') {
+              if (isDeadline(leaderSignal)) {
                 this.backoff(
                   identity,
                   new PythonBridgeError(
@@ -258,7 +285,15 @@ export class EapiSessionOwner {
               // Fence late acquisition output only; never invalidate other warm callers.
               if (identity === this.identity && this.generation === input.generation)
                 this.generation++;
-            } else if (error?.code !== 'CIRCUIT_BREAKER_OPEN') {
+            } else if (
+              error?.code !== 'CIRCUIT_BREAKER_OPEN' &&
+              !(
+                error?.context?.details?.request_issued === false &&
+                ['invalid_argument', 'configuration_error'].includes(
+                  error?.context?.details?.reason,
+                )
+              )
+            ) {
               // Admission was refused before login; it is not a login failure
               // and must not start or extend the owner's cooldown episode.
               this.backoff(identity, error);

@@ -1,9 +1,14 @@
 # Article Support and External Citation Architecture
 
+> Historical processing record. Its processing paths, examples, dependency
+> relationships and measurements describe the earlier text implementation, not
+> this acquisition checkout. Retired processing fixtures have been removed from
+> this tip; use Git history for the old paths. See [migration](../text-processing-migration.md).
+
 **Version**: 1.0
 **Date**: 2025-10-18
 **Status**: Design Specification
-**Related**: PHASE_2_INTEGRATION_SPECIFICATION.md, ADR-006
+**Related**: [historical integration specification](https://github.com/rookslog/zlibrary-mcp/blob/c8798addc98d83e50bb743b98b48d2490476dcb0/docs/specifications/PHASE_2_INTEGRATION_SPECIFICATION.md), ADR-006
 
 ---
 

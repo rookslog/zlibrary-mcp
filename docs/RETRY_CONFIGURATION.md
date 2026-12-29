@@ -35,6 +35,41 @@ The Z-Library MCP server implements comprehensive retry logic with exponential b
 | `CIRCUIT_BREAKER_THRESHOLD` | `5` | Number of failed logical dependency calls before opening circuit |
 | `CIRCUIT_BREAKER_TIMEOUT` | `60000` | Time in ms before attempting to close circuit (1 minute) |
 
+### Merged-search comparison wait
+
+`BOOK_SOURCE_SEARCH_WAIT_MS` is a positive whole decimal millisecond value
+(default `12000`, maximum `2147483647`); invalid or blank values refuse startup.
+When multiple source jobs are dispatched, one monotonic deadline starts before
+local planning. Only results observed strictly before it enter the frozen
+reply. If all jobs settle sooner, it returns sooner. A sole dispatched job
+retains its ordinary bridge budget. Shorter explicit caller budgets still win.
+
+The comparison cut is `search_cut`, a neutral cancellation, distinct from a
+real auth/provider deadline and caller cancellation. It does not charge the
+breaker or create authentication backoff. Queued waiters withdraw; issued work
+remains owned through TERM/grace/KILL and late output is discarded. A `late`
+line says the reply stopped waiting for a dispatched job, not whether a request
+was issued or cleanup completed. Locks and worker capacity stay with their
+owners until cleanup actually finishes. Cancelling a retained refill withdraws
+one subscriber; last withdrawal aborts it, with the position fenced until its
+adapter promise settles before an explicit retry can dispatch. Programmatic
+`CallOptions.timeoutMs` applies separately to each refill subscriber. Expiry
+returns `provider_timeout` / `caller_timeout` and withdraws only that caller; a
+longer-budget peer continues. This local wait expiry is neutral to provider
+health. The bridge operation keeps its ordinary owner budget; the subscriber
+does not install its shorter timer on shared work. Adapter settlement does not
+claim physical cleanup or lock release.
+
+LibGen comparison searches use a private 5-second per-mirror allowance,
+clamped by the remaining walk. Preflight, pacing and the search itself share
+that allowance, so a slow preflight or rate wait leaves less for the request.
+Other mirrors remain candidates. This short search allowance changes neither
+download resolution nor transfer budgets. The whole comparison wait is
+separate from these source-local budgets. Pacing refusal or slice exhaustion
+before issuing a search uses `mirror_slice_exhausted`; an issued search that
+times out retains `search_timeout`. Anna's retains its ordinary source budget
+under the outer comparison wait.
+
 ### Multi-Source Timeout Configuration
 
 Nothing in the multi-source path may run unbounded. Two layers cooperate, and
@@ -45,12 +80,14 @@ the outer Node budget must remain larger than the worst-case inner provider walk
 | `BOOK_SOURCE_CONNECT_TIMEOUT` | `10` | TCP/TLS connect budget per phase, in seconds |
 | `BOOK_SOURCE_READ_TIMEOUT` | `30` | Response-read budget per phase, in seconds |
 | `BOOK_SOURCE_TOTAL_TIMEOUT` | `45` | Wall-clock budget for one provider operation, in seconds |
-| `BOOK_SOURCE_DOWNLOAD_TIMEOUT` | `1500` | One wall-clock budget for the complete source candidate walk (resolution plus full-transfer attempts), in seconds |
-| `BOOK_SOURCE_DOWNLOAD_RESUME_ATTEMPTS` | `2` | Maximum extra requests for recovery within one source transfer; `0` disables recovery, values above `10` are capped at `10`, and empty, invalid or negative values use `2`. Recovery uses the same download deadline. |
+| `BOOK_SOURCE_DOWNLOAD_TIMEOUT` | `1500` | Base wall-clock budget for resolution plus full-transfer attempts, in seconds; known size can extend it up to the ceiling |
+| `BOOK_SOURCE_DOWNLOAD_FLOOR_SPEED` | `40960` | Budgeting floor in bytes/second (40 KiB/s); this is an allowance calculation, not a minimum-speed cutoff |
+| `BOOK_SOURCE_DOWNLOAD_TIMEOUT_CEILING` | `3600` | Size-scaling ceiling in seconds; effective ceiling is at least the configured base, and both are clamped to the Node owner |
+| `BOOK_SOURCE_DOWNLOAD_RESUME_ATTEMPTS` | `2` | No-progress recovery requests allowed within one source transfer; new high-water gain accumulates across attempts and each 64 KiB credit resets the count; `0` disables recovery, values above `10` are capped at `10`, and empty, invalid or negative values use `2`. Recovery uses the same download deadline. |
 | `BOOK_SOURCE_PREFLIGHT` | `true` | Probe DNS and TCP before a provider request |
-| `BOOK_SOURCE_PREFLIGHT_TIMEOUT` | `5` | Budget per DNS or TCP probe phase, in seconds |
+| `BOOK_SOURCE_PREFLIGHT_TIMEOUT` | `5` | Aggregate budget for DNS and TCP connect together, in seconds |
 | `PYTHON_BRIDGE_TIMEOUT` | `240000` | Ordinary Python bridge wall-clock budget, in milliseconds |
-| `PYTHON_BRIDGE_LONG_TIMEOUT` | `2400000` | Acquisition bridge budget, in milliseconds |
+| `PYTHON_BRIDGE_LONG_TIMEOUT` | `3900000` | Acquisition bridge budget, in milliseconds |
 | `PYTHON_BRIDGE_KILL_GRACE` | `3000` | Grace between process-tree termination and forced kill, in milliseconds |
 
 The Node runner falls back to defaults for malformed, non-positive, non-finite,
@@ -133,44 +170,100 @@ separate EAPI calls. An L/A child defaults to a 165s walk + 30s overhead,
 leaving 45s under its 240s owner. The public tool does not combine those
 children into one Python `auto` walk or claim a whole-tool 240s deadline.
 
-The provider download chain has a separate 1500s default because a large book
-can exceed a per-attempt search budget. This timeout wraps resolution **and**
-transfer; do not add the 165s resolution walk again. With 30s overhead its
-allocation is 1530s, leaving 870s under the default 2400s long owner. Download
-configuration also clamps the chain timeout to that owner's remainder.
+The source chain uses `max(download_timeout, min(ceiling, known_bytes / floor_speed))`.
+Existing selection metadata (`size_mb`, numeric byte `filesize`/`size`, or a
+size string with B/KB/MB/GB or KiB/MiB/GiB) supplies the size before resolution;
+units use powers of 1024. Missing or malformed sizes retain the base allowance.
+Unusable size fields fall through to later fields. The effective ceiling is at
+least the configured base, so a raised base is not silently shortened. Both
+remain clamped to the owning timer. There is no extra size probe and response
+headers do not restart the deadline.
+The 1500s base and default 3600s ceiling wrap resolution **and** transfer; do not add
+the 165s resolution walk again. The 3900s default Node long owner leaves 300s
+over the ceiling for overhead and acquisition reserves. Configured shorter
+owners still clamp the chain, including the size extension. Malformed,
+non-positive or non-finite floor/ceiling settings use the defaults.
 Text processing does not ship in 2.0; there is no OCR allocation here.
 
 Acquisition has a separate **outer deadline** derived from the effective Node
 call timer, normally `PYTHON_BRIDGE_LONG_TIMEOUT`. The runner passes its validated
 per-spawn timeout through the internal `PYTHON_BRIDGE_CALL_TIMEOUT_MS` environment
 value, overriding any inherited value; direct Python calls fall back to
-`PYTHON_BRIDGE_LONG_TIMEOUT` when it is absent. The acquisition budget subtracts
+`PYTHON_BRIDGE_LONG_TIMEOUT` when it is absent. A malformed internal effective
+value falls back to the resolved ordinary `PYTHON_BRIDGE_TIMEOUT`, matching
+Node's per-call parser. The acquisition budget subtracts
 `min(30s, owning timer / 8)` and a 1ms margin from that owner, including when
 `CallOptions.timeoutMs` shortens it. One clock spans lease waiting, receipt verification,
 transfer and finalization; the provider chain remains an inner bound. Transfer
 may spend only the remaining time minus a reserved finalization slice of
-`min(135s, initial acquisition budget / 8)`.
+`min(135s, initial acquisition budget / 8)`. The outer transfer watchdog allows
+`min(100ms, reserve / 8)` from that reserve for cancellation cleanup, so the
+inner source chain can retain its mirror attribution while closing streams.
 
 Deadline checks apply before the commit point, including staging and hashing
 an existing destination to decide whether it can be reused. The commit point is
 final publication (or adoption of a verified identical destination), not private
 staging. After that point there is **no cooperative deadline refusal**:
 post-publication hashing, receipt writing and the reply finish under the Node
-long timer's hard stop. This avoids reporting a local timeout after committing
-an artifact, without promising unlimited post-commit execution.
+effective call timer's hard stop. This avoids reporting a local timeout after
+committing an artifact, without promising unlimited post-commit execution.
 
 On download, `walk_budget_exhausted` maps to `outcome_unknown` when a request was
 issued, and to `provider_timeout` before issuance. Local budget exhaustion is
 not evidence of a provider failure and does not trip its circuit breaker.
 
-Source downloads have a separate 1,500-second default because a valid large
-book can exceed the 45-second search and URL-resolution budget. The 2,400-second
-long bridge default provides headroom over the source candidate-walk budget for
-receipt checks, authentication and publication/finalization. The 1,500-second
-source download budget covers resolution and full-transfer attempts together.
-If provider budgets are overridden, keep
-`PYTHON_BRIDGE_LONG_TIMEOUT` larger than the inner download budget after
-converting milliseconds to seconds, with headroom for the surrounding work.
+Recovery uses the already resolved URL and one staged file. New high-water bytes
+are credited across attempts. At least 64 KiB beyond the last credited offset
+resets the no-progress count; smaller gains accumulate toward
+that next credit while spending the allowance. The initial attempt retains its
+existing recovery allowance. Resending a prefix, restarting gzip at the same
+prefix, and tiny valid ranges cannot earn repeated credit. Decoded chunks are
+written as they arrive, including partial tails; a dropped encoded
+response still clears its stage and restarts without Range because decoded
+offsets cannot address encoded bytes. `0` continues to disable recovery.
+When an untried mirror or provider remains, recovery also checks feasibility
+once at least 64 KiB has been observed. For a known decoded total, it estimates
+the time to receive the remaining bytes at the net high-water rate so far,
+including the next retry wait. If that exceeds 1.5 times the chain time left,
+it abandons this mirror and proceeds to the next candidate. Each guard decision
+emits one stderr record containing only the net rate and time left.
+
+Candidates are resolved lazily; an untried alternative may fail resolution,
+preflight, admission or transfer. After all normal candidates are exhausted,
+the acquisition returns once to each guard-abandoned result in order, with its
+guard disabled. It reuses that resolved URL and the original quota observation; it
+does not spend another key or resolve the URL again. Its discarded stage is not
+resumed: the return starts at zero in a new private stage. The original chain
+and acquisition deadline still bound these return attempts and their recovery.
+A late abandon deletes the stage, so the return starts from zero and, if the
+link speeds up after the drop, can fail where resuming the stage would have
+finished.
+
+If no guard abandoned a result, there is no extra attempt. LibGen's existing
+second resolution pass remains separate: if it eventually yields a result that
+is abandoned, exhausted later candidates lead to the same once-per-URL returns,
+without a third resolution pass.
+
+A lone or last candidate, and transfers without a known total, keep the existing
+patience up to the same deadline. A transfer with an unknown or misleading total
+can still use the whole deadline and prevent failover; no metadata-size estimate
+is introduced here. This check runs before retries; it does not interrupt a
+connection that keeps streaming without a retry.
+Every admitted retry waits 250 ms, including read/protocol drops and 416
+restarts. A Range reply of 500, 502, 503 or 504 preserves its prefix for another allowed request.
+An exhausted HTTP error keeps its `HTTP NNN` detail.
+Other HTTP statuses retain their existing handling, including 416 recovery.
+All waits and retries stay inside the original chain deadline and acquisition
+owner. Retrying a transfer never re-resolves Anna's keyed fast-download URL or
+counts another quota spend. The guard-specific final URL return stays inside
+that same call; the outer acquisition call is not automatically retried.
+
+If every LibGen mirror fails resolution, the adapter waits at most one second
+inside the remaining resolution deadline and walks the mirrors once more.
+Both passes' ordered failures remain in the existing aggregate error. Once a
+candidate has been yielded, or the first pass stopped on a budget refusal, no
+second pass is made. Anna's and Z-Library resolution are unchanged. If provider budgets are overridden, keep the long
+Node owner above the ceiling with headroom for overhead and finalization.
 
 LibGen download resolution inspects at most the first 2 KiB of a candidate
 response. Some CDNs ignore `Range` and answer `200`; the probe streams and closes
@@ -291,15 +384,17 @@ outside both Node retry multiplication and circuit-breaker accounting.
 
 ### Composed Node waiting budgets (defaults)
 
-Let B be 240 s for ordinary work, 2,400 s for acquisition. In default
+Let B be 240 s for ordinary work, 3,900 s for acquisition. In default
 memory-session mode, EAPI has at most B for acquisition plus B for the operation
-(including validation, retries and one auth refresh): 480 s ordinary / 4,800 s long.
+(including validation, retries and one auth refresh): 480 s ordinary / 7,800 s long.
 Other calls (also EAPI in `per-call` mode) allow at most `4B + 7 s` across four
-attempts and 1/2/4 s backoff: 967 s ordinary / 9,607 s long. Details-bearing and
+attempts and 1/2/4 s backoff: 967 s ordinary / 15,607 s long. Details-bearing and
 full-deadline failures stop after one B, not four. These are configured waiting
 ceilings, not real-time guarantees for filesystem work, event-loop stalls or child
 teardown (up to 3 s kill grace). Custom retry/budget settings change these sums;
 MCP cancellation interrupts runner work and backoff rather than waiting them out.
+Public `acquire_book` retains zero automatic whole-call retries; the four-attempt
+formula describes other retry-enabled calls, including the legacy download facade.
 
 ## Usage Examples
 

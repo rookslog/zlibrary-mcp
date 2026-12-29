@@ -1,3 +1,5 @@
+import { isIP } from 'node:net';
+
 /** Closed diagnostics shared by the error envelope and logger; never upstream prose. */
 export interface AuthDiagnostics {
   failure_kind: 'auth_rejected' | 'transport' | 'wall' | 'ambiguous_status';
@@ -8,6 +10,24 @@ export interface AuthDiagnostics {
 }
 const kinds = ['auth_rejected', 'transport', 'wall', 'ambiguous_status'];
 const keys = ['failure_kind', 'http_status', 'attempt', 'refresh_count', 'request_id'];
+
+/** Reconstruct refusal text from bounded typed fields; never reuse provider prose. */
+export function redirectRefusalMessage(
+  type: unknown,
+  host: unknown,
+  status: unknown,
+): string | undefined {
+  if (
+    type === 'RedirectRefusedError' &&
+    typeof status === 'number' &&
+    [301, 302, 303, 307, 308].includes(status) &&
+    typeof host === 'string' &&
+    host.length <= 253 &&
+    (/^(?:[A-Za-z0-9.-]+|<missing>|<invalid>)$/.test(host) || isIP(host) === 6)
+  ) {
+    return `Redirect refused (HTTP ${status}) to host ${host}`;
+  }
+}
 export function readAuthDiagnostics(value: unknown): AuthDiagnostics | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return;
   const v = value as Record<string, any>;
@@ -62,9 +82,9 @@ export function authDiagnosticsFor(
                   'ReadTimeout',
                   'WriteTimeout',
                   'ConnectTimeout',
-                  'ConnectError',
                   'PoolTimeout',
                   'RemoteProtocolError',
+                  'RedirectRefusedError',
                 ].includes(type) ||
                 ['NETWORK_ERROR', 'TIMEOUT', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT'].includes(
                   error?.code,
@@ -86,6 +106,38 @@ export function authDiagnosticsFor(
 export function safeEapiFailureEnvelope(value: any): Record<string, any> | undefined {
   const diagnostics = readAuthDiagnostics(value?.diagnostics);
   if (!diagnostics) {
+    const loginMessages: Record<string, string> = {
+      login_state_changed: 'Saved login changed; run zlibrary login and retry',
+      login_metadata_unavailable:
+        'Login metadata is unavailable; check Python setup and private permissions before retrying.',
+    };
+    const loginReason = value?.details?.reason;
+    if (
+      ['StoreError', 'ValueError'].includes(value?.type) &&
+      !('diagnostics' in value) &&
+      value.details?.request_issued === false &&
+      typeof loginReason === 'string' &&
+      Object.hasOwn(loginMessages, loginReason)
+    )
+      return {
+        error: loginMessages[loginReason],
+        type: 'StoreError',
+        details: { reason: loginReason, request_issued: false },
+      };
+    if (value?.type === 'SourceConfigurationError' && !('diagnostics' in value))
+      return {
+        error: 'Source deadline configuration error; see docs/RETRY_CONFIGURATION.md',
+        type: value.type,
+        details: {
+          reason: 'configuration_error',
+          request_issued: false,
+          ...(['PYTHON_BRIDGE_TIMEOUT', 'PYTHON_BRIDGE_LONG_TIMEOUT'].includes(
+            value.details?.variable,
+          )
+            ? { variable: value.details.variable }
+            : {}),
+        },
+      };
     // main validates arguments before authentication. Preserve the typed local
     // verdict only when diagnostics are absent, never when a record was rejected.
     // Do not retain its argument-bearing exception message.
@@ -128,6 +180,7 @@ export function safeEapiFailureEnvelope(value: any): Record<string, any> | undef
   const types = [
     'EAPIAuthenticationError',
     'HTTPStatusError',
+    'RedirectRefusedError',
     'DiamWallError',
     'NonJSONResponseError',
     'ReadTimeout',
@@ -152,6 +205,11 @@ export function safeEapiFailureEnvelope(value: any): Record<string, any> | undef
     diagnostics,
     ...(diagnostics.http_status === undefined ? {} : { status_code: diagnostics.http_status }),
   };
+  const refusal = redirectRefusalMessage(result.type, value.redirect_host, diagnostics.http_status);
+  if (refusal) {
+    result.redirect_host = value.redirect_host;
+    result.error = refusal;
+  }
   if (value.login_failed)
     result.login_failed = {
       status_code: diagnostics.http_status,
@@ -179,11 +237,21 @@ export function safeEapiFailureEnvelope(value: any): Record<string, any> | undef
       'breaker_open',
       'integrity_mismatch',
       'partial_transfer',
+      'protocol_error',
       'internal',
       'timeout',
       'aborted',
+      'dns_failure',
+      'dns_timeout',
+      'connect_refused',
+      'connect_error',
+      'tls_error',
+      'search_timeout',
+      'mirror_slice_exhausted',
+      'quota_exhausted',
+      'unknown',
     ];
-    result.details = {
+    const project = (detail: Record<string, any>) => ({
       ...(reasons.includes(detail.reason) ? { reason: detail.reason } : {}),
       ...(typeof detail.request_issued === 'boolean'
         ? { request_issued: detail.request_issued }
@@ -191,7 +259,22 @@ export function safeEapiFailureEnvelope(value: any): Record<string, any> | undef
       ...(typeof detail.destination_occupied === 'boolean'
         ? { destination_occupied: detail.destination_occupied }
         : {}),
-    };
+      ...(detail.reason === 'http_error' &&
+      typeof detail.detail === 'string' &&
+      /^HTTP [1-5][0-9]{2}$/.test(detail.detail)
+        ? { detail: detail.detail }
+        : {}),
+    });
+    result.details = project(detail);
+    if (Array.isArray(detail.failures))
+      result.details.failures = detail.failures
+        .filter((failure: any) => failure && typeof failure === 'object' && !Array.isArray(failure))
+        .map((failure: any) => ({
+          ...project(failure),
+          ...(['libgen', 'annas', 'annas_archive', 'auto', 'zlibrary'].includes(failure.provider)
+            ? { provider: failure.provider }
+            : {}),
+        }));
   }
   return result;
 }

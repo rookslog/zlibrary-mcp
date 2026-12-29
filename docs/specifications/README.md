@@ -55,12 +55,12 @@
 **Related**:
 - Data Model: `lib/rag_data_models.py::NoteInfo`
 - ADR: (pending - ADR-009 candidate)
-- See also: [docs/CITATION_INFERENCE_ARCHITECTURE.md](../CITATION_INFERENCE_ARCHITECTURE.md)
+- See also: [docs/CITATION_INFERENCE_ARCHITECTURE.md](https://github.com/rookslog/zlibrary-mcp/blob/c8798addc98d83e50bb743b98b48d2490476dcb0/docs/CITATION_INFERENCE_ARCHITECTURE.md)
 
 ---
 
 ### Fast Prefilter Architecture
-**File**: [FAST_PREFILTER_ARCHITECTURE_FINAL.md](FAST_PREFILTER_ARCHITECTURE_FINAL.md)
+**File**: [FAST_PREFILTER_ARCHITECTURE_FINAL.md](https://github.com/rookslog/zlibrary-mcp/blob/c8798addc98d83e50bb743b98b48d2490476dcb0/docs/specifications/FAST_PREFILTER_ARCHITECTURE_FINAL.md)
 **Size**: 16KB
 **Status**: 📋 Design Complete, Implementation Pending
 **Created**: 2025-10-18
@@ -88,12 +88,12 @@
 **Related**:
 - [ADR-006](../adr/ADR-006-Quality-Pipeline-Architecture.md) - Quality pipeline architecture
 - [SOUS_RATURE_RECOVERY_STRATEGY.md](#sous-rature-recovery-strategy) - Visual detection strategy
-- Performance Budget: `test_files/performance_budgets.json`
+- Performance Budget: `parked-text-processing-2026-10:test_files/performance_budgets.json`
 
 ---
 
 ### Performance Optimization Clever Engineering
-**File**: [PERFORMANCE_OPTIMIZATION_CLEVER_ENGINEERING.md](PERFORMANCE_OPTIMIZATION_CLEVER_ENGINEERING.md)
+**File**: [PERFORMANCE_OPTIMIZATION_CLEVER_ENGINEERING.md](https://github.com/rookslog/zlibrary-mcp/blob/c8798addc98d83e50bb743b98b48d2490476dcb0/docs/specifications/PERFORMANCE_OPTIMIZATION_CLEVER_ENGINEERING.md)
 **Size**: 20KB
 **Status**: 📋 Design Phase
 **Created**: 2025-10-18
@@ -121,12 +121,12 @@
 
 **Related**:
 - [FAST_PREFILTER_ARCHITECTURE_FINAL.md](#fast-prefilter-architecture) - Prefilter optimization
-- Performance Budget: `test_files/performance_budgets.json`
+- Performance Budget: `parked-text-processing-2026-10:test_files/performance_budgets.json`
 
 ---
 
 ### Phase 2 Integration Specification
-**File**: [PHASE_2_INTEGRATION_SPECIFICATION.md](PHASE_2_INTEGRATION_SPECIFICATION.md)
+**File**: [PHASE_2_INTEGRATION_SPECIFICATION.md](https://github.com/rookslog/zlibrary-mcp/blob/c8798addc98d83e50bb743b98b48d2490476dcb0/docs/specifications/PHASE_2_INTEGRATION_SPECIFICATION.md)
 **Size**: 19KB
 **Status**: ✅ Implemented (Oct 2025)
 **Created**: 2025-10-17
@@ -161,7 +161,7 @@
 ### Rigorous Real-World TDD Strategy
 **File**: [RIGOROUS_REAL_WORLD_TDD_STRATEGY.md](RIGOROUS_REAL_WORLD_TDD_STRATEGY.md)
 **Size**: 26KB
-**Status**: ✅ Implemented and Active
+**Status**: Historical; text-processing workflow is parked
 **Created**: 2025-10-18
 
 **Scope**: Test-driven development methodology for RAG pipeline using real PDFs (no mocks)
@@ -170,13 +170,13 @@
 1. **Real PDFs Only** - No mocked data, use actual test fixtures
 2. **Ground Truth Validation** - Manual verification required
 3. **No Regressions** - All tests must pass before commit
-4. **Performance Budgets** - Enforced via `performance_budgets.json`
+4. **Performance Budgets** - Historical budgets in the preserved text tree
 
-**Test Infrastructure**:
-- Test PDFs: `test_files/` (Derrida, Heidegger, synthetic tests)
-- Ground Truth: `test_files/ground_truth/` (manual verification)
-- Performance Budgets: `test_files/performance_budgets.json`
-- Pre-commit Hooks: Automated real PDF testing
+**Historical test infrastructure** (see [migration](../text-processing-migration.md)):
+- Test PDFs: preserved text tree only; removed from this checkout
+- Ground Truth: preserved text tree only; removed from this checkout
+- Performance Budgets: `parked-text-processing-2026-10:test_files/performance_budgets.json` (historical)
+- Pre-commit Hooks: historical automated real PDF testing
 
 **Implementation Status**:
 - [x] TDD workflow defined
@@ -189,13 +189,13 @@
 **Related**:
 - [.claude/TDD_WORKFLOW.md](../../.claude/TDD_WORKFLOW.md) - Workflow guide
 - [.claude/RAG_QUALITY_FRAMEWORK.md](../../.claude/RAG_QUALITY_FRAMEWORK.md) - Quality framework
-- [docs/TESTING_LESSONS_LEARNED.md](../TESTING_LESSONS_LEARNED.md) - Testing insights
-- Test Infrastructure: `__tests__/python/`, `test_files/`
+- [docs/TESTING_LESSONS_LEARNED.md](https://github.com/rookslog/zlibrary-mcp/blob/c8798addc98d83e50bb743b98b48d2490476dcb0/docs/TESTING_LESSONS_LEARNED.md) - Testing insights
+- Test Infrastructure: preserved text tree; current parser fixtures are listed in the [migration guide](../text-processing-migration.md#retired-processing-fixtures)
 
 ---
 
 ### Selective OCR Strategy
-**File**: [SELECTIVE_OCR_STRATEGY.md](SELECTIVE_OCR_STRATEGY.md)
+**File**: [SELECTIVE_OCR_STRATEGY.md](https://github.com/rookslog/zlibrary-mcp/blob/c8798addc98d83e50bb743b98b48d2490476dcb0/docs/specifications/SELECTIVE_OCR_STRATEGY.md)
 **Size**: 21KB
 **Status**: 🔄 Core Implemented, Refinements Pending
 **Created**: 2025-10-17
@@ -236,7 +236,7 @@ IF garbled detected AND no visual markers (X-marks)
 ---
 
 ### Sous-Rature Recovery Strategy
-**File**: [SOUS_RATURE_RECOVERY_STRATEGY.md](SOUS_RATURE_RECOVERY_STRATEGY.md)
+**File**: [SOUS_RATURE_RECOVERY_STRATEGY.md](https://github.com/rookslog/zlibrary-mcp/blob/c8798addc98d83e50bb743b98b48d2490476dcb0/docs/specifications/SOUS_RATURE_RECOVERY_STRATEGY.md)
 **Size**: 17KB
 **Status**: 🔄 Core Implemented, Enhancements Pending
 **Created**: 2025-10-14

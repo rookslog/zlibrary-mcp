@@ -72,6 +72,23 @@ see [issue #245](https://github.com/rookslog/zlibrary-mcp/issues/245):
 | `test_garbled_performance.py::TestScalability::test_large_region_acceptable` | 10 ms timing budget |
 | `test_real_world_validation.py::TestRealWorldSousRature::test_derrida_sous_rature_detection` | scalar unpack error in detector; held repair |
 
+## Retired processing fixtures
+
+The acquisition checkout removes retired processing fixtures nothing uses:
+PDFs, EPUB/TXT samples, extracted baselines, annotations, budget records and
+processing fixture guides. They remain in Git history. The preserved text
+workflow above is separate from this checkout.
+
+Only two parser fixtures remain under `test_files/`:
+
+- `annas/search_results.html`: metadata parsing in `test_annas_adapter.py`.
+- `libgen/mixed_book_article_results.html`: parsing in `test_libgen_article_rows.py`
+  and the offline article-probe regression in `test_check_upstream.py`.
+
+No `test_files/*.pdf` LFS rule or processing-output ignore entries are needed
+here. The npm allowlist excludes these HTML fixtures, and the Docker build
+context continues to exclude `test_files`.
+
 ## Verification boundary
 
 The retained test suites must collect without processing libraries. The import
@@ -100,3 +117,44 @@ replaced; it does not promise to preserve that environment. This rollback
 experiment is not a supported text-restoration command and does not replace
 the separate pinned installation recommendation above. See
 [the check's instructions](../scripts/README.md#upgrade-and-rollback-check).
+
+## Rationale retained from historical processing plans
+
+These lessons explain the preserved work; they do not activate a text feature,
+accept a proposed milestone, or qualify the old implementation.
+
+- **Files instead of payloads:** the old PDF integration design saved extracted
+  text on disk and returned a path so downstream readers could consume it without
+  placing an entire document in the protocol response. Acquisition retains the
+  original-file boundary; a future text component must own its output contract.
+- **Visual fidelity is separate from text cleanliness:** ADR-008 records why
+  readable text can still have visual erasure marks. The preserved code at
+  `parked-text-processing-2026-10` does use a 2% symbol-density prefilter:
+  when detection is enabled and no page is flagged, it disables strikethrough
+  detection for the whole document. When any page is flagged, unflagged pages
+  can still receive on-demand visual detection. Detection defaults off. This
+  document-level gate remains unresolved against ADR-008 and must be addressed
+  before porting; the prefilter's speed and recall estimates do not resolve it.
+  Preserve both the underlying words and intentional erasure marks; OCR and
+  handwritten annotations need separate checks.
+- **Continuation is a state transition:** the historical footnote detector
+  tracked new, incomplete, complete and orphaned notes across pages, combined
+  geometry/font/text signals, and distinguished word-break hyphens from normal
+  spacing. Its first design tracked only one incomplete note; missing spatial
+  metadata and simultaneous continuations remain limits to test rather than
+  an accuracy promise.
+- **Quality reports must say what ran:** the old scoring review called for
+  scored/skipped counts and reasons, explicit expected-corpus coverage, separate
+  body/footnote/structure metrics, and intentional baseline regeneration.
+  Empty or unhydrated corpora cannot support a no-regression conclusion.
+  A proposed scheduled trend report was distinct from an adopted merge gate.
+- **Tests and projections are different evidence:** representative document
+  checks can expose errors hidden by mocked extraction. Small unit counts,
+  hypothetical timings and session-level readiness claims do not establish
+  corpus-wide accuracy or performance. Keep negative results and known limits
+  beside positive results when revisiting the preserved work.
+
+Historical detail remains readable in the
+[pre-trim public tree](https://github.com/rookslog/zlibrary-mcp/tree/c8798addc98d83e50bb743b98b48d2490476dcb0/docs/specifications)
+and [scoring review](https://github.com/rookslog/zlibrary-mcp/blob/master/claudedocs/architecture/phase-20-21-review-2026-07-24.md).
+Use current milestones and public decisions for accepted scope.

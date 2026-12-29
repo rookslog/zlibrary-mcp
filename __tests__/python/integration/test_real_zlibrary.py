@@ -9,7 +9,8 @@ IMPORTANT: These tests use real credentials and make real API calls.
 - Be respectful of Z-Library's resources
 - Use small result sets (limit=5-10)
 - Don't run these in tight loops
-- Clean up downloads after tests
+- A real download spends account quota and requires ZLIBRARY_LIVE_DOWNLOAD=1
+- Clean up downloads after explicitly opted-in tests
 
 Run with: pytest -m integration
 Skip with: pytest -m "not integration"
@@ -29,6 +30,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "..", "li
 from term_tools import search_by_term
 from author_tools import search_by_author
 import python_bridge
+from .ci_credentials import Secret, login_with_credentials
 
 
 # Keys get_book_metadata_complete may return: the detail fields get_book reports
@@ -95,16 +97,6 @@ def _assert_hegel_author(books):
 
 
 @pytest.fixture(scope="module")
-def credentials():
-    """Provide Z-Library credentials from environment."""
-    return {
-        "email": os.getenv("ZLIBRARY_EMAIL"),
-        "password": os.getenv("ZLIBRARY_PASSWORD"),
-        "mirror": os.getenv("ZLIBRARY_MIRROR", ""),
-    }
-
-
-@pytest.fixture(scope="module")
 def test_download_dir():
     """Provide temporary download directory for integration tests."""
     test_dir = Path("./downloads_integration_test")
@@ -124,10 +116,9 @@ class TestRealAuthentication:
         from zlibrary.eapi import EAPIClient
 
         client = EAPIClient(eapi_domain)
-        login_result = await client.login(credentials["email"], credentials["password"])
-
-        # Verify login succeeded
-        assert login_result.get("success") == 1
+        assert await login_with_credentials(client, credentials), (
+            "Integration login failed"
+        )
 
         # Verify we can search after authentication
         search_result = await client.search("test", limit=1)
@@ -141,12 +132,18 @@ class TestRealAuthentication:
 
         client = EAPIClient(eapi_domain)
         try:
-            login_result = await client.login("invalid@example.com", "wrongpassword")
+            login_succeeded = await login_with_credentials(
+                client,
+                {
+                    "email": Secret("invalid@example.com"),
+                    "password": Secret("wrongpassword"),
+                },
+            )
         except Exception:
             pass  # A login exception is an expected authentication failure.
         else:
             # Keep this assertion outside the login exception handler.
-            assert login_result.get("success") != 1
+            assert not login_succeeded
         finally:
             await client.close()
 
@@ -155,7 +152,9 @@ class TestRealAuthentication:
         from zlibrary.eapi import EAPIClient
 
         client = EAPIClient(eapi_domain)
-        await client.login(credentials["email"], credentials["password"])
+        assert await login_with_credentials(client, credentials), (
+            "Integration login failed"
+        )
 
         # Perform multiple searches with same session
         result1 = await client.search("test", limit=1)
@@ -222,18 +221,6 @@ class TestRealBasicSearch:
             language = book.get("language")
             assert isinstance(language, str) and language.casefold() == "english"
 
-    async def test_recent_books_contract(self, zlib_client):
-        """Check the distinct recent endpoint using the already-authenticated fixture.
-
-        Inspect upstream shape before bridge normalization can turn a missing
-        books field into an empty list. No new client or login is created.
-        """
-        result = await zlib_client.get_recently()
-        assert isinstance(result, dict)
-        assert result.get("success", 1) == 1
-        assert isinstance(result.get("books"), list)
-        assert all(isinstance(book, dict) for book in result["books"])
-
 
 @pytest.mark.integration
 class TestRealTermSearch:
@@ -248,8 +235,8 @@ class TestRealTermSearch:
         # rate-limits repeated logins from one IP, so per-call logins flake.
         result = await search_by_term(
             term="dialectic",
-            email=credentials["email"],
-            password=credentials["password"],
+            email="",
+            password="",
             limit=5,
             eapi_client=zlib_client,
         )
@@ -279,8 +266,8 @@ class TestRealTermSearch:
 
         result = await search_by_term(
             term="philosophy",
-            email=credentials["email"],
-            password=credentials["password"],
+            email="",
+            password="",
             year_from=2000,
             languages="english",
             limit=5,
@@ -309,8 +296,8 @@ class TestRealAuthorSearch:
 
         result = await search_by_author(
             author="Hegel",
-            email=credentials["email"],
-            password=credentials["password"],
+            email="",
+            password="",
             limit=5,
             eapi_client=zlib_client,
         )
@@ -336,8 +323,8 @@ class TestRealAuthorSearch:
 
         result = await search_by_author(
             author="Hegel, Georg",
-            email=credentials["email"],
-            password=credentials["password"],
+            email="",
+            password="",
             limit=5,
             eapi_client=zlib_client,
         )
@@ -354,8 +341,8 @@ class TestRealAuthorSearch:
 
         result = await search_by_author(
             author="Hegel",
-            email=credentials["email"],
-            password=credentials["password"],
+            email="",
+            password="",
             # EAPI years describe editions, not the author's lifetime.
             year_from=1950,
             year_to=2025,
@@ -537,8 +524,8 @@ class TestRealWorldEdgeCases:
         # The term helper exposes total_results as the returned page length.
         result = await search_by_term(
             term="xyzabc123nonexistent987",
-            email=credentials["email"],
-            password=credentials["password"],
+            email="",
+            password="",
             limit=5,
             eapi_client=zlib_client,
         )
@@ -554,6 +541,10 @@ class TestRealWorldEdgeCases:
 class TestDownloadOperations:
     """Test download functionality with real Z-Library."""
 
+    @pytest.mark.skipif(
+        os.getenv("ZLIBRARY_LIVE_DOWNLOAD") != "1",
+        reason="A real download spends account quota; set ZLIBRARY_LIVE_DOWNLOAD=1 to opt in",
+    )
     async def test_download_small_book(
         self, credentials, zlib_client, test_download_dir
     ):

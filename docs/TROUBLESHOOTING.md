@@ -113,20 +113,38 @@ optional failures usually mean a secondary source is unreachable.
 
 ### Common causes
 
-- **Anti-bot wall on a Z-Library domain** (`diamwall_blocked` in the health check, or
+- **Anti-bot wall on a Z-Library domain** (`redirect_refused` or `diamwall_blocked` in the health check, or
   the doctor reporting "DiamWall anti-bot wall"): some Z-Library domains (notably
   `z-library.sk` and `1lib.sk` since 2026-07) block programmatic `/eapi` access with
-  the DiamWall wall — a 307 self-redirect, then 513/517 "Access Denied". The server
-  handles this automatically: it probes its candidate list (`z-library.ec` first)
-  with an unauthenticated one-row `POST /eapi/book/search` and logs in on the first
-  healthy domain, and hydra-mode discovery skips advertised domains that fail the same
-  probe. If every built-in candidate is walled on your network, pin a domain you
-  know works:
+  the DiamWall wall — a 307 self-redirect before the wall's 513/517 "Access Denied".
+  Credential-bearing requests now stop at that 307 with `Redirect refused` rather
+  than follow it. The server probes its candidate list (`z-library.ec` first)
+  with an unauthenticated one-row `POST /eapi/book/search`. If none passes, it makes
+  one initial login attempt to surface the error. A redirect refusal, connection
+  failure/timeout, wall or non-JSON login reply can advance the walk, but each
+  subsequent host must pass the probe and is attempted at most once. Read/write
+  timeouts do not start this walk. Auth rejection,
+  other HTTP errors and an explicit pin stop it. Domain discovery also probes
+  advertised candidates. If every built-in candidate is walled, independently
+  verify a working domain before pinning it:
   ```bash
   export ZLIBRARY_EAPI_DOMAIN=<working-domain>
   ```
   A pinned domain is used exactly as given — no probing, no silent switching — so
   unset it again to return to automatic fallback.
+- **`Redirect refused (HTTP NNN)`**: the configured endpoint answered with a
+  redirect. This is an upstream failure, not evidence of a bad password/key.
+  Requests carrying credentials do not follow Location, even to the same host.
+  An unpinned login can use another configured host only under the probe rule above;
+  a pinned login stays on that host. For a wall's 307, try an independently verified
+  working domain or another source rather than retrying the same wall repeatedly.
+  If the service has moved to an unlisted domain, verify that domain independently
+  before setting `ZLIBRARY_EAPI_DOMAIN`, or use a release with an updated candidate
+  list. Do not treat the hostname in an error as proof that it is trusted.
+  For a file-download refusal, link resolution may already have consumed quota;
+  a manual retry may spend more. Wait for a usable direct link or choose another
+  configured source. Anna's member page GETs are the bounded exception: at most
+  five same-origin hops; its account POST and key-bearing API calls follow none.
 - **Region blocking**: Z-Library domains are blocked on some networks. Domain discovery
   ("hydra mode") normally finds a working mirror at runtime; you can pin one explicitly:
   ```bash
@@ -180,36 +198,23 @@ debugging the client side.
 
 ---
 
-## Preserved 1.4.x PDF tests (historical)
+## Retained parser fixtures (developers)
 
-This section applies only to the preserved text-processing installation. The
-acquisition-only suite does not need PDF engines or hydrated processing fixtures.
+This checkout keeps two HTML fixtures: `test_files/annas/search_results.html`
+for Anna's metadata parsing and `test_files/libgen/mixed_book_article_results.html`
+for LibGen book/article parsing and the offline upstream-probe regression.
+Retired processing PDFs, extracted text, annotations and guides are absent.
+The acquisition tests do not require their LFS objects or processing engines.
 
-### Symptom
-
-Many Python tests fail with PDF parse errors; files under `test_files/` are ~130 bytes.
-
-### Cause
-
-The test corpus is stored in **Git LFS**. Without LFS you have pointer files, not PDFs.
-
-### Solution
-
-```bash
-sudo apt-get install -y git-lfs   # or brew install git-lfs
-git lfs pull                      # from the repo root
-file test_files/*.pdf             # should say "PDF document", not "ASCII text"
-```
-
-> Do not run `git lfs install` inside this repo — it refuses to overwrite the repo's
-> existing `pre-push` hook. `git lfs pull` alone is enough for fetching objects.
+Historical processing test instructions belong to the separate preserved text
+installation; see [the migration guide](text-processing-migration.md#preserved-implementation-and-unresolved-work).
 
 ### Which tests need what
 
 | Subset | Command | Needs |
 |---|---|---|
 | Fast (what CI gates PRs on) | `uv run pytest -m "not slow and not integration and not performance"` | nothing extra |
-| Full corpus | `uv run pytest` | LFS objects |
+| Preserved processing corpus | Use the isolated preserved text installation | Separate processing environment |
 | Live integration | `uv run pytest -m integration` | `ZLIBRARY_EMAIL`/`ZLIBRARY_PASSWORD` (auto-**skips** without them) |
 | E2E | `npm run test:e2e` | Docker |
 

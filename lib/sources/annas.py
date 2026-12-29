@@ -9,11 +9,15 @@ Key decisions:
 - ANNAS-SCRAPE-SEARCH: Search via HTML scraping (no search API exists)
 """
 
+import asyncio
+import logging
 import re
-from typing import Dict, List, Optional
-from urllib.parse import quote, urlsplit
+import time
+from typing import Dict, List, NoReturn, Optional
+from urllib.parse import quote, quote_plus, urlsplit
 
 import httpx
+from zlibrary.eapi import RedirectRefusedError, raise_for_refused_redirect
 from bs4 import BeautifulSoup
 from bs4.element import Tag
 
@@ -38,6 +42,64 @@ from .net import (
 )
 
 PROVIDER = "annas"
+
+
+def _raise_keyed_error(error: SourceError) -> NoReturn:
+    """Do not retain the keyed request, including in an active caller handler."""
+    try:
+        raise error from None
+    finally:
+        # `from None` only suppresses display; raising still sets __context__.
+        error.__context__ = None
+
+
+def _is_empty_search(soup: BeautifulSoup) -> bool:
+    # Published renderer search.html:450-464 and English messages.po:5261-5266,
+    # revision d26b35249a5a5241dfe2ce512dbf0d6502999c5e; synthetic fixture,
+    # not a captured live page. Search validates challenges before this check.
+    for marker in soup.select(
+        "form.js-search-form[role='search'] div > span.font-bold"
+    ):
+        if marker.get_text(" ", strip=True) != "No files found.":
+            continue
+        if marker.find_parent(["a", "script", "style", "template", "noscript"]):
+            continue
+        if marker.find_parent(class_="js-aarecord-list-outer"):
+            continue
+        if any(
+            node.has_attr("hidden")
+            or str(node.get("aria-hidden", "")).lower() == "true"
+            or {"hidden", "invisible"}.intersection(node.get("class", []))
+            or re.search(
+                r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))"
+                r"\s*(?:!important\s*)?(?:;|$)",
+                node.get("style", ""),
+                re.I,
+            )
+            for node in (marker, *marker.parents)
+        ):
+            continue
+        return True
+    return False
+
+
+def _valid_download_url(url: str) -> bool:
+    """Validate components without rewriting a provider's signed URL text."""
+    if url != url.strip() or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in url):
+        return False
+    try:
+        parts = urlsplit(url)
+        # Reading .port validates numeric syntax and the 0..65535 range.
+        parts.port
+        return (
+            parts.scheme in ("http", "https")
+            and bool(parts.hostname)
+            and parts.username is None
+            and parts.password is None
+        )
+    except ValueError:
+        return False
+
 
 # Each Anna's result renders a metadata strip of "·"-separated segments, e.g.
 #   English [en] · PDF · 5.6MB · 2008 · 📕 Book (fiction) · 🚀/lgli/nexusstc/zlib
@@ -139,14 +201,14 @@ class AnnasArchiveAdapter(SourceAdapter):
 
     Configuration:
     - annas_base_url: Base URL for Anna's Archive (default: https://annas-archive.gl)
-    - annas_secret_key: API key for fast downloads (required for get_download_url)
+    - annas_secret_key: Member key for search sign-in and fast downloads
 
     Security: the secret key is only ever attached to hosts in
     config.ANNAS_TRUSTED_HOSTS. Anna's Archive domains lapse and get re-registered
     by squatters (annas-archive.li is a Trellian parking page as of 2026-03), and
     the fast-download API sends the key as a URL query parameter — sending it to
     an unverified host would disclose it to whoever now controls the domain.
-    Search (which carries no key) is not restricted.
+    Anonymous search is not restricted; member sign-in reuses this guard.
     """
 
     def __init__(self, config: SourceConfig):
@@ -165,6 +227,189 @@ class AnnasArchiveAdapter(SourceAdapter):
         self.port = port_of(self.base_url)
         self.scheme = urlsplit(self.base_url).scheme or "https"
         self._client: Optional[httpx.AsyncClient] = None
+        self._member_lock = asyncio.Lock()
+        self._member_generation = 0
+        self._had_member_session = False
+        self._member_state = "none"
+        self._member_retry_at = 0.0
+        # httpcore DEBUG logs include raw Set-Cookie response headers. Keep
+        # transport chatter out of diagnostics while a member owner is alive.
+        self._transport_filter = lambda record: False
+        self._transport_loggers = []
+        if self.secret_key:
+            for name in (
+                "httpx",
+                "httpcore.connection",
+                "httpcore.http11",
+                "httpcore.http2",
+                "httpcore.proxy",
+                "httpcore.socks",
+            ):
+                logger = logging.getLogger(name)
+                logger.addFilter(self._transport_filter)
+                self._transport_loggers.append(logger)
+
+    def _guard_key_host(self) -> None:
+        """Shared credential destination guard for sign-in and fast download."""
+        host = (urlsplit(self.base_url).hostname or "").lower()
+        if host not in ANNAS_TRUSTED_HOSTS:
+            _raise_keyed_error(
+                ProviderConfigurationError(
+                    PROVIDER,
+                    host,
+                    f"Refusing to send ANNAS_SECRET_KEY to unverified host '{host}'. "
+                    f"The fast-download API passes the key as a URL parameter, and "
+                    f"lapsed Anna's Archive domains get re-registered by squatters "
+                    f"(annas-archive.li is now a parking page). Set ANNAS_BASE_URL "
+                    f"to a known Anna's Archive domain "
+                    f"({', '.join(sorted(ANNAS_TRUSTED_HOSTS))}) or update "
+                    f"ANNAS_TRUSTED_HOSTS in lib/sources/config.py if the project "
+                    f"has moved to a new domain you have verified yourself.",
+                )
+            )
+
+    def _has_member_cookie(self, client) -> bool:
+        request = httpx.Request("GET", f"{self.base_url}/search")
+        client.cookies.set_cookie_header(request)
+        return bool(
+            re.search(
+                r"(?:^|;\s*)aa_account_id2=[^;]+", request.headers.get("cookie", "")
+            )
+        )
+
+    def member_status(self) -> Dict:
+        """Local coarse state only; never expose credential or cookie data."""
+        if self._member_state == "active" and self._client is not None:
+            if not self._has_member_cookie(self._client):
+                self._member_state = "none"
+        return {
+            "member_key_configured": bool(self.secret_key),
+            "member_session": self._member_state,
+        }
+
+    def _reject_member(self, client, state="rejected") -> None:
+        client.cookies = httpx.Cookies()
+        self._member_state = state
+        # Same fixed-cooldown style as the provider circuit breaker.
+        self._member_retry_at = time.monotonic() + 60.0
+
+    async def _signin(
+        self, client, refused_generation=None
+    ) -> Optional[RedirectRefusedError]:
+        if not self.secret_key:
+            return
+        async with self._member_lock:
+            if refused_generation is not None:
+                if refused_generation != self._member_generation:
+                    return  # Another search already refreshed this generation.
+                client.cookies = httpx.Cookies()
+                self._member_state = "none"
+            if self.member_status()["member_session"] == "active":
+                return
+            if time.monotonic() < self._member_retry_at:
+                return
+            try:
+                self._guard_key_host()
+                if self.scheme != "https":
+                    return
+            except ProviderConfigurationError:
+                return
+            refusal = None
+            try:
+                response = await client.post(
+                    f"{self.base_url}/account/",
+                    data={"key": self.secret_key},
+                    follow_redirects=False,
+                )
+                if not isinstance(response, httpx.Response):
+                    raise TypeError("Invalid sign-in response")
+                # Refuse Location independently of a fresh cookie on this response.
+                # Keep no traceback containing the credential-bearing request.
+                try:
+                    raise_for_refused_redirect(response)
+                except RedirectRefusedError as error:
+                    refusal = error.with_traceback(None)
+                location = response.headers.get("location")
+                origin = httpx.URL(self.base_url)
+                target = response.url.join(location) if location else origin
+                foreign = (
+                    target.scheme,
+                    target.host,
+                    target.port,
+                ) != (
+                    origin.scheme,
+                    origin.host,
+                    origin.port,
+                )
+                rejected = refusal is None and (
+                    response.status_code in (401, 403)
+                    or (response.status_code == 200 and not self._is_check(response))
+                )
+                accepted = (
+                    200 <= response.status_code < 400
+                    and not foreign
+                    and self._has_member_cookie(client)
+                    and any(
+                        c.name == "aa_account_id2" and c.value and not c.is_expired()
+                        for c in response.cookies.jar
+                    )
+                )
+            except asyncio.CancelledError:
+                # A timed-out/cancelled sign-in must not become a per-search retry.
+                self._member_generation += 1
+                self._reject_member(client, "none")
+                raise
+            except Exception:
+                # Do not log, chain or retain the failed keyed request/body.
+                accepted = rejected = False
+            self._member_generation += 1
+            if accepted:
+                self._member_state = "active"
+                self._had_member_session = True
+                self._member_retry_at = 0.0
+            else:
+                self._reject_member(client, "rejected" if rejected else "none")
+            return refusal
+
+    @staticmethod
+    def _is_check(response) -> bool:
+        text = response.text
+        if not isinstance(text, str):
+            return False
+        soup = BeautifulSoup(text, "html.parser")
+        title = soup.title.get_text(" ", strip=True) if soup.title else ""
+        if soup.select_one("a[href^='/md5/']"):
+            return False
+        return bool(re.fullmatch(r"ddos[- ]guard", title, re.I))
+
+    async def _search_page(self, client, url):
+        await self._signin(client)
+        for attempt in range(2):
+            generation = self._member_generation
+            active = self._member_state == "active"
+            refusal = False
+            try:
+                response = await self._fetch(client, url)
+                refusal = self._is_check(response)
+                if not refusal:
+                    return response
+            except httpx.HTTPStatusError as exc:
+                if not active or exc.response.status_code not in (401, 403):
+                    raise
+                refusal = True
+            if refusal and active and attempt == 0:
+                await self._signin(client, generation)
+                continue
+            if active and generation == self._member_generation:
+                self._reject_member(client)
+            _raise_keyed_error(
+                ProviderResponseError(
+                    PROVIDER,
+                    self.host,
+                    "Browser verification or member session refused",
+                    reason="http_error",
+                )
+            )
 
     async def _get_client(self) -> httpx.AsyncClient:
         """Get or create HTTP client.
@@ -235,9 +480,38 @@ class AnnasArchiveAdapter(SourceAdapter):
         Exists so the status check sits *inside* the wall-clock budget rather
         than after it.
         """
-        response = (
-            await client.get(url, params=params) if params else await client.get(url)
-        )
+        if params and "key" in params:
+            # The API key in the URL must never be replayed through redirects.
+            response = await client.get(url, params=params, follow_redirects=False)
+            raise_for_refused_redirect(response)
+        # A concurrent sign-in can populate the cookie jar during this GET.
+        elif self.secret_key:
+            origin = httpx.URL(self.base_url)
+            if params:
+                url = str(httpx.URL(url).copy_merge_params(params))
+            for hop in range(6):
+                response = await client.get(url, follow_redirects=False)
+                if not response.is_redirect:
+                    break
+                target = response.url.join(response.headers.get("location", ""))
+                if hop == 5 or (target.scheme, target.host, target.port) != (
+                    origin.scheme,
+                    origin.host,
+                    origin.port,
+                ):
+                    _raise_keyed_error(
+                        ProviderResponseError(
+                            PROVIDER,
+                            self.host,
+                            "Page redirect refused",
+                            reason="http_error",
+                        )
+                    )
+                url = str(target)
+        elif params:
+            response = await client.get(url, params=params)
+        else:
+            response = await client.get(url)
         response.raise_for_status()
         return response
 
@@ -276,13 +550,42 @@ class AnnasArchiveAdapter(SourceAdapter):
             # on every chunk, so a host that trickles bytes never trips it. The
             # outer budget is what actually enforces config.total_timeout.
             response = await bounded_await(
-                self._fetch(client, url),
+                self._search_page(client, url),
                 _attempt_budget(self.config, deadline),
                 provider=PROVIDER,
                 host=self.host,
                 operation="search",
             )
         except Exception as exc:
+            diagnostic = str(exc)
+            request = getattr(exc, "_request", None)
+            if request is not None:
+                diagnostic += str(request.url) + repr(request.headers)
+            echoes_key = bool(self.secret_key) and any(
+                token in diagnostic
+                for token in (
+                    self.secret_key,
+                    quote(self.secret_key, safe=""),
+                    quote_plus(self.secret_key, safe=""),
+                )
+            )
+            if self._had_member_session or echoes_key:
+                attributed = self._as_source_error(exc)
+                # Keep numeric HTTP evidence for the breaker, never the raw message.
+                _raise_keyed_error(
+                    type(attributed)(
+                        PROVIDER,
+                        self.host,
+                        f"HTTP {exc.response.status_code}"
+                        if isinstance(exc, httpx.HTTPStatusError)
+                        else (
+                            "Browser verification or member request failed"
+                            if isinstance(exc, SourceError)
+                            else type(exc).__name__
+                        ),
+                        reason=attributed.reason,
+                    )
+                )
             raise self._as_source_error(exc) from exc
 
         soup = BeautifulSoup(response.text, "html.parser")
@@ -306,6 +609,40 @@ class AnnasArchiveAdapter(SourceAdapter):
 
             results.append(self._build_result(link, md5, title))
 
+        # HTML entities decode during parsing; scan the actual returned metadata
+        # as well as raw HTML so an escaped credential cannot become a title.
+        if self.secret_key:
+            secrets = [self.secret_key]
+            if self._had_member_session:
+                secrets.extend(
+                    c.value for c in client.cookies.jar if c.name == "aa_account_id2"
+                )
+            if any(
+                token and token in repr(results)
+                for secret in secrets
+                for token in (
+                    secret,
+                    quote(secret, safe=""),
+                    quote_plus(secret, safe=""),
+                )
+            ):
+                _raise_keyed_error(
+                    ProviderResponseError(
+                        PROVIDER,
+                        self.host,
+                        "Credential echo omitted",
+                        reason="protocol_error",
+                    )
+                )
+        if not results and not _is_empty_search(soup):
+            _raise_keyed_error(
+                ProviderResponseError(
+                    PROVIDER,
+                    self.host,
+                    "Unrecognised page: no result rows or recognised empty-results marker",
+                    reason="protocol_error",
+                )
+            )
         return results
 
     def _build_result(self, link: Tag, md5: str, title: str) -> UnifiedBookResult:
@@ -404,29 +741,16 @@ class AnnasArchiveAdapter(SourceAdapter):
         """
         host = (urlsplit(self.base_url).hostname or "").lower()
         if not self.secret_key:
-            raise ProviderConfigurationError(
-                PROVIDER,
-                host,
-                "ANNAS_SECRET_KEY not configured",
+            _raise_keyed_error(
+                ProviderConfigurationError(
+                    PROVIDER,
+                    host,
+                    "ANNAS_SECRET_KEY not configured",
+                )
             )
 
-        if host not in ANNAS_TRUSTED_HOSTS:
-            raise ProviderConfigurationError(
-                PROVIDER,
-                host,
-                f"Refusing to send ANNAS_SECRET_KEY to unverified host '{host}'. "
-                f"The fast-download API passes the key as a URL parameter, and "
-                f"lapsed Anna's Archive domains get re-registered by squatters "
-                f"(annas-archive.li is now a parking page). Set ANNAS_BASE_URL "
-                f"to a known Anna's Archive domain "
-                f"({', '.join(sorted(ANNAS_TRUSTED_HOSTS))}) or update "
-                f"ANNAS_TRUSTED_HOSTS in lib/sources/config.py if the project "
-                f"has moved to a new domain you have verified yourself.",
-            )
+        self._guard_key_host()
 
-        await self._preflight(deadline)
-
-        client = await self._get_client()
         url = f"{self.base_url}/dyn/api/fast_download.json"
         params = {
             "md5": md5,
@@ -435,6 +759,8 @@ class AnnasArchiveAdapter(SourceAdapter):
         }
 
         try:
+            await self._preflight(deadline)
+            client = await self._get_client()
             response = await bounded_await(
                 self._fetch(client, url, params=params),
                 _attempt_budget(self.config, deadline),
@@ -442,61 +768,113 @@ class AnnasArchiveAdapter(SourceAdapter):
                 host=self.host,
                 operation="download resolution",
             )
+            response.content.decode("utf-8")
             data = response.json()
+        except RedirectRefusedError as exc:
+            _raise_keyed_error(
+                ProviderResponseError(
+                    PROVIDER,
+                    self.host,
+                    f"Redirect refused (HTTP {exc.status_code})",
+                    reason="http_error",
+                )
+            )
         except httpx.HTTPStatusError as exc:
-            final_url = urlsplit(str(exc.response.url))
-            final_host = (final_url.hostname or "").lower()
+            final_url = exc.response.request.url
+            configured_url = httpx.URL(url)
             is_configured_fast_download_endpoint = (
-                final_host == self.host
-                and final_host in ANNAS_TRUSTED_HOSTS
-                and final_url.path == "/dyn/api/fast_download.json"
+                (
+                    (final_url.scheme, final_url.port)
+                    == (configured_url.scheme, configured_url.port)
+                    or (configured_url.scheme == "http" and final_url.scheme == "https")
+                )
+                and final_url.host == configured_url.host
+                and final_url.raw_path.partition(b"?")[0]
+                == configured_url.raw_path.partition(b"?")[0]
+                and final_url.userinfo == configured_url.userinfo
+                and final_url.params.get_list("key") == [self.secret_key]
+                and final_url.params.get_list("md5") == [md5]
             )
             if (
                 exc.response.status_code in (401, 403)
                 and is_configured_fast_download_endpoint
             ):
-                raise ProviderConfigurationError(
+                _raise_keyed_error(
+                    ProviderConfigurationError(
+                        PROVIDER,
+                        self.host,
+                        f"ANNAS_SECRET_KEY rejected by fast-download endpoint "
+                        f"(HTTP {exc.response.status_code})",
+                    )
+                )
+            _raise_keyed_error(
+                ProviderResponseError(
                     PROVIDER,
                     self.host,
-                    f"ANNAS_SECRET_KEY rejected by fast-download endpoint "
-                    f"(HTTP {exc.response.status_code})",
-                    # `from None`, not `from exc`, on every path out of this
-                    # method: the fast-download API takes ANNAS_SECRET_KEY as a
-                    # URL *query parameter*, and httpx exceptions carry
-                    # `.request.url`. A chained cause therefore puts the key
-                    # into any formatted traceback — logs, crash reports, an
-                    # error surfaced to an MCP client. The adapter's own
-                    # message already says what went wrong without it.
-                ) from None
-            raise self._as_source_error(exc) from None
+                    f"HTTP {exc.response.status_code}",
+                    reason="http_error",
+                )
+            )
+        except UnicodeDecodeError:
+            _raise_keyed_error(
+                ProviderResponseError(
+                    PROVIDER,
+                    self.host,
+                    "Response body is not valid UTF-8",
+                    reason="protocol_error",
+                )
+            )
         except Exception as exc:
-            raise self._as_source_error(exc) from None
+            attributed = self._as_source_error(exc)
+            # Preserve classification, but never transport prose or attached
+            # request/response attributes. Search keeps its diagnostic chain.
+            _raise_keyed_error(
+                type(attributed)(
+                    PROVIDER, self.host, type(exc).__name__, reason=attributed.reason
+                )
+            )
 
         if not isinstance(data, dict):
-            raise ProviderResponseError(
-                PROVIDER,
-                self.host,
-                f"Expected JSON object, received {type(data).__name__}",
-                reason="protocol_error",
+            _raise_keyed_error(
+                ProviderResponseError(
+                    PROVIDER,
+                    self.host,
+                    f"Expected JSON object, received {type(data).__name__}",
+                    reason="protocol_error",
+                )
             )
 
         # Check for API error
         if data.get("error"):
-            raise ProviderResponseError(
-                PROVIDER,
-                self.host,
-                f"Anna's Archive API error: {data['error']}",
-                reason="http_error",
+            detail = str(data["error"])
+            # Keep benign API diagnostics, but omit an echoed keyed request.
+            if (
+                self.secret_key in detail
+                or quote(self.secret_key, safe="").lower() in detail.lower()
+                or quote_plus(self.secret_key, safe="").lower() in detail.lower()
+                or "key=" in detail.lower()
+            ):
+                detail = "details omitted"
+            _raise_keyed_error(
+                ProviderResponseError(
+                    PROVIDER,
+                    self.host,
+                    f"Anna's Archive API error: {detail}",
+                    reason="http_error",
+                )
             )
 
         # Extract download URL
         download_url = data.get("download_url")
-        if not isinstance(download_url, str) or not download_url.strip():
-            raise ProviderResponseError(
-                PROVIDER,
-                self.host,
-                "download_url must be a non-empty string",
-                reason="protocol_error",
+        if not isinstance(download_url, str) or not _valid_download_url(download_url):
+            _raise_keyed_error(
+                ProviderResponseError(
+                    PROVIDER,
+                    self.host,
+                    "download_url must be an absolute HTTP(S) URL with a host, valid port, "
+                    "no credentials, surrounding whitespace or control characters",
+                    reason="protocol_error",
+                )
             )
 
         # Extract quota info if available
@@ -504,20 +882,35 @@ class AnnasArchiveAdapter(SourceAdapter):
         if "account_fast_download_info" in data:
             account_info = data["account_fast_download_info"]
             if not isinstance(account_info, dict):
-                raise ProviderResponseError(
-                    PROVIDER,
-                    self.host,
-                    "account_fast_download_info must be an object",
-                    reason="protocol_error",
+                _raise_keyed_error(
+                    ProviderResponseError(
+                        PROVIDER,
+                        self.host,
+                        "account_fast_download_info must be an object",
+                        reason="protocol_error",
+                    )
                 )
-            if (
-                "downloads_left" in account_info
-                and account_info["downloads_left"] is not None
+            for field in (
+                "downloads_left",
+                "downloads_per_day",
+                "downloads_done_today",
             ):
+                if account_info.get(field) is not None and (
+                    type(account_info[field]) is not int or account_info[field] < 0
+                ):
+                    _raise_keyed_error(
+                        ProviderResponseError(
+                            PROVIDER,
+                            self.host,
+                            f"{field} must be a non-negative integer",
+                            reason="protocol_error",
+                        )
+                    )
+            if account_info.get("downloads_left") is not None:
                 quota_info = QuotaInfo(
                     downloads_left=account_info["downloads_left"],
-                    downloads_per_day=account_info.get("downloads_per_day", 0),
-                    downloads_done_today=account_info.get("downloads_done_today", 0),
+                    downloads_per_day=account_info.get("downloads_per_day"),
+                    downloads_done_today=account_info.get("downloads_done_today"),
                 )
 
         return DownloadResult(
@@ -529,6 +922,13 @@ class AnnasArchiveAdapter(SourceAdapter):
 
     async def close(self) -> None:
         """Clean up HTTP client resources."""
-        if self._client:
-            await self._client.aclose()
+        try:
+            if self._client:
+                await self._client.aclose()
+        finally:
             self._client = None
+            for logger in self._transport_loggers:
+                logger.removeFilter(self._transport_filter)
+            self._transport_loggers.clear()
+        self._member_state = "none"
+        self._member_retry_at = 0.0

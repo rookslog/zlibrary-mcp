@@ -26,13 +26,20 @@ permissions:
   contents: read
   issues: write
 
+concurrency:
+  group: upstream-contract-check
+  cancel-in-progress: false
+
 jobs:
   reachability:
     name: Source reachability
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     outputs:
+      attempt: ${{ github.run_attempt }}
       report: ${{ steps.probe.outputs.report }}
       failed: ${{ steps.probe.outputs.failed }}
+      probe_outcome: ${{ steps.probe.outcome }}
       # Probe-observed block, with the domain retained for live selection and reporting.
       # This cannot distinguish an IP refusal from a wall affecting everyone.
       zlib_blocked: ${{ steps.probe.outputs.zlib_blocked }}
@@ -42,84 +49,265 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           build: 'false'
+      - name: Read previous rolling issue
+        id: previous
+        uses: actions/github-script@v9
+        env:
+          PREVIOUS_ISSUE_PATH: previous-upstream-issue.md
+        with:
+          script: |
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              ...context.repo, state: 'all', labels: 'upstream-drift', per_page: 100, sort: 'created', direction: 'desc',
+            });
+            const matching = issues.filter(issue => issue.title === 'Upstream contract check failing' && !issue.pull_request &&
+              issue.labels?.some(label => (label.name || label) === 'upstream-drift'));
+            const existing = matching.find(issue => issue.state === 'open') ||
+              matching.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))[0];
+            const today = new Date().toISOString().slice(0, 10);
+            const validDate = value => {
+              if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value < '0001-01-01') return false;
+              const stamp = Date.parse(value + 'T00:00:00Z');
+              return Number.isFinite(stamp) && new Date(stamp).toISOString().slice(0, 10) === value && value <= today;
+            };
+            const statusMarker = body => {
+              const marker = [...body.matchAll(/<!-- upstream-source-status: (.*?) -->/g)].at(-1);
+              if (!marker) return null;
+              try {
+                const state = JSON.parse(marker[1]);
+                return state && typeof state === 'object' && !Array.isArray(state) && Object.values(state).every(validDate) ? marker[0] : null;
+              } catch { return null; }
+            };
+            const recoveryDate = body => {
+              const value = [...body.matchAll(/<!-- upstream-recovered-at: (.*?) -->/g)].at(-1)?.[1];
+              return validDate(value) ? value : null;
+            };
+            const trustedSnapshot = comment => {
+              const body = comment.body || '';
+              return comment.user?.login === 'github-actions[bot]' && body.startsWith('<!-- upstream-report-snapshot -->\n') &&
+                statusMarker(body) !== null && (!body.includes('<!-- upstream-recovered-at:') || recoveryDate(body) !== null);
+            };
+            let previous = existing?.body || '';
+            if (existing) {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                ...context.repo, issue_number: existing.number, per_page: 100,
+              });
+              const snapshot = comments.filter(trustedSnapshot).at(-1);
+              previous = snapshot?.body || previous;
+            }
+            require('node:fs').writeFileSync(process.env.PREVIOUS_ISSUE_PATH, previous);
       - name: Probe configured sources
         id: probe
-        run: uv run python scripts/check_upstream.py --github-output
+        continue-on-error: true
+        env:
+          # Empty repository variable means the default. Set to zlibrary to
+          # retain warning-only behaviour for Anna's Archive and LibGen.
+          UPSTREAM_RELIED_SOURCES: ${{ vars.UPSTREAM_RELIED_SOURCES || 'zlibrary,libgen' }}
+        run: |
+          command_token="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+          printf '::stop-commands::%s\n' "$command_token"
+          uv run python scripts/check_upstream.py --github-output --previous-issue previous-upstream-issue.md --report-file upstream-report.txt 2>&1
+      - name: Report source warning
+        id: source_warning
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json
+          from datetime import date, datetime, timezone
+          from pathlib import Path
+          try:
+              data = json.loads(Path("upstream-report.json").read_text(encoding="utf-8"))
+          except (OSError, ValueError):
+              raise SystemExit(0)
+          rows = data.get("results", []) if isinstance(data, dict) else []
+          for row in rows if isinstance(rows, list) else []:
+              if not isinstance(row, dict) or row.get("source") != "annas-archive" or row.get("ok") is not False or row.get("relied_on") is not False:
+                  continue
+              value = row.get("first_seen")
+              try:
+                  day = date.fromisoformat(value)
+              except (TypeError, ValueError):
+                  continue
+              if day.isoformat() != value or day > datetime.now(timezone.utc).date():
+                  continue
+              status = row.get("status") if row.get("status") in ("blocked", "changed") else "changed"
+              print(f"::warning::Anna's Archive probe is {status}; first seen {value} (UTC); warning-only alert policy.")
+          PY
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: upstream-source-report
+          path: |
+            upstream-report.txt
+            upstream-report.json
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Preserve this attempt's probe evidence for source health
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        if: always()
+        with:
+          name: upstream-source-health-probe-${{ github.run_attempt }}
+          path: upstream-report.json
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Fail the job when a relied-on source is blocked or changed
+        if: steps.probe.outcome == 'failure'
+        run: exit 1
 
   live_tests:
     name: Live integration suite
     runs-on: ubuntu-latest
-    # Credentials live in repository secrets. Forks and credential-less setups
+    # A dedicated CI test account, once configured, lives in repository secrets. Setups without it
     # skip cleanly rather than reporting a false failure. Depends on the
     # reachability probe so a network-level block skips the suite instead of
     # burning login attempts (~10/hour/IP) against a wall.
     needs: reachability
-    if: github.event_name == 'schedule' || inputs.run_live_tests
+    if: always() && (github.event_name == 'schedule' || inputs.run_live_tests)
     outputs:
+      attempt: ${{ github.run_attempt }}
       status: ${{ steps.live.outputs.status }}
       blocked: ${{ steps.live.outputs.blocked }}
+      execution_started: ${{ steps.live.outputs.execution_started }}
+      pytest_exit_code: ${{ steps.live.outputs.pytest_exit_code }}
+      outcome: ${{ steps.live.outcome }}
     steps:
       - uses: actions/checkout@v7
         with:
           # Processing corpus is preserved separately; acquisition tests need no LFS PDFs.
           lfs: false
       - uses: ./.github/actions/setup
-      # Coverage is gated by the full acquisition suite, not credentialed live probes.
-      # Acquisition-only tests collect without document-processing packages (#250).
-      - name: Collect retained integration tests
-        run: uv run pytest -m integration --collect-only --no-cov -q
       - name: Run integration-marked tests against live Z-Library
         id: live
         env:
-          ZLIBRARY_EMAIL: ${{ secrets.ZLIBRARY_EMAIL }}
-          ZLIBRARY_PASSWORD: ${{ secrets.ZLIBRARY_PASSWORD }}
+          ZLIBRARY_TEST_SESSION_VALUES: ${{ runner.temp }}/zlibrary-live-sessions.jsonl
+          ZLIBRARY_EMAIL: ${{ secrets.ZLIBRARY_CI_EMAIL }}
+          ZLIBRARY_PASSWORD: ${{ secrets.ZLIBRARY_CI_PASSWORD }}
           ZLIB_BLOCKED: ${{ needs.reachability.outputs.zlib_blocked }}
           ZLIB_PROBE_DOMAIN: ${{ needs.reachability.outputs.zlib_domain }}
           ZLIBRARY_EAPI_DOMAIN: ${{ needs.reachability.outputs.zlib_domain }}
         run: |
+          if ! python3 -I - "$ZLIB_PROBE_DOMAIN" <<'PY'
+          import ast
+          import os
+          import sys
+          from pathlib import Path
+          source = Path(os.environ.get("GITHUB_WORKSPACE", ".")) / "zlibrary/src/zlibrary/eapi.py"
+          tree = ast.parse(source.read_text(encoding="utf-8"))
+          assignments = [node for node in tree.body if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "DEFAULT_EAPI_DOMAINS" for target in node.targets)]
+          stores = [node for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id == "DEFAULT_EAPI_DOMAINS" and isinstance(node.ctx, ast.Store)]
+          if len(assignments) != 1 or len(stores) != 1:
+              raise SystemExit(1)
+          domains = ast.literal_eval(assignments[0].value)
+          if not isinstance(domains, (list, tuple)) or not domains or not all(isinstance(value, str) and value.strip() for value in domains):
+              raise SystemExit(1)
+          raise SystemExit(0 if sys.argv[1] in domains else 1)
+          PY
+          then
+            echo "::warning::Z-Library probe domain is not configured — live suite skipped."
+            echo "status=unknown" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ "$ZLIB_BLOCKED" = "true" ]; then
             echo "::warning::Z-Library reachability probe reported a block on $ZLIB_PROBE_DOMAIN — live suite skipped. Run npm run doctor from another network to distinguish an IP refusal from a domain-wide wall."
             echo "status=blocked" >> "$GITHUB_OUTPUT"
             echo "blocked=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [ -z "$ZLIBRARY_EMAIL" ] || [ -z "$ZLIBRARY_PASSWORD" ]; then
-            echo "::warning::ZLIBRARY_EMAIL/ZLIBRARY_PASSWORD secrets are not set — live suite skipped."
-            echo "status=skipped" >> "$GITHUB_OUTPUT"
+          if [ "$ZLIB_BLOCKED" != "false" ]; then
+            echo "::warning::Z-Library reachability block state is unknown — live suite skipped without logging in."
+            echo "status=unknown" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          if [ -z "$ZLIBRARY_EMAIL" ] || [ -z "$ZLIBRARY_PASSWORD" ]; then
+            echo "live suite not run: no CI account configured"
+            echo "status=no_account" >> "$GITHUB_OUTPUT"
+            echo "blocked=false" >> "$GITHUB_OUTPUT"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              echo "live suite not run: no CI account configured" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 0
+          fi
+          umask 077
+          : > "$ZLIBRARY_TEST_SESSION_VALUES"
+          # Use the same literal-false gate for collection and execution.
+          # Coverage belongs to the full acquisition suite (#250).
+          uv run pytest -m integration --collect-only --no-cov -q > live.log 2>&1
+          echo "execution_started=true" >> "$GITHUB_OUTPUT"
           set +e
-          uv run pytest -m integration --no-cov --benchmark-disable --no-header --junitxml=live.xml -q 2>&1 | tee live.log
-          code=${PIPESTATUS[0]}
+          uv run pytest -m integration --no-cov --benchmark-disable --no-header --tb=short --junitxml=live.xml -q >> live.log 2>&1
+          code=$?
           set -e
+          echo "pytest_exit_code=$code" >> "$GITHUB_OUTPUT"
           uv run python scripts/classify_live_tests.py --exit-code "$code" --junitxml live.xml
-      - uses: actions/upload-artifact@v7
+      - name: Replace sensitive values in test output
+        id: filter_output
         if: always()
+        env:
+          ZLIBRARY_TEST_SESSION_VALUES: ${{ runner.temp }}/zlibrary-live-sessions.jsonl
+          ZLIBRARY_EMAIL: ${{ secrets.ZLIBRARY_CI_EMAIL }}
+          ZLIBRARY_PASSWORD: ${{ secrets.ZLIBRARY_CI_PASSWORD }}
+        run: python3 scripts/filter_live_test_output.py
+      - name: Prepare counts-only live evidence
+        id: live_counts
+        if: always() && steps.filter_output.outcome == 'success'
+        continue-on-error: true
+        run: python3 scripts/live_test_counts.py
+      - uses: actions/upload-artifact@v7
+        if: always() && steps.filter_output.outcome == 'success'
         with:
           name: live-integration-log
           path: |
             live.log
             live.xml
           if-no-files-found: ignore
+          retention-days: 1
+      - name: Preserve this attempt's live evidence for source health
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        if: always() && steps.filter_output.outcome == 'success' && steps.live_counts.outcome == 'success'
+        with:
+          name: upstream-source-health-live-${{ github.run_attempt }}
+          path: live-counts.json
+          if-no-files-found: ignore
           retention-days: 30
+      - name: Show prepared test summary
+        id: filtered_summary
+        if: always() && steps.filter_output.outcome == 'success' && steps.live.outputs.status != 'no_account'
+        run: |
+          python3 - <<'PYTHON'
+          import xml.etree.ElementTree as ET
+          try:
+              root = ET.parse("live.xml").getroot()
+          except (OSError, ET.ParseError):
+              print("No prepared live test report is available.")
+          else:
+              cases = list(root.iter("testcase"))
+              failures = sum(element.tag in ("failure", "error") for element in root.iter())
+              skipped = sum(case.find("skipped") is not None for case in cases)
+              print(f"Prepared live test output: {len(cases)} test case(s), {failures} failure(s), {skipped} skipped.")
+          PYTHON
       - name: Fail the job when live tests regressed
         if: steps.live.outputs.status == 'failed'
         run: |
-          echo "Live integration tests failed — see the uploaded log."
+          echo "Live integration tests failed; filtered output is available only when preparation and upload succeed."
           exit 1
 
   report:
     name: File drift issue
     runs-on: ubuntu-latest
     needs: [reachability, live_tests]
-    if: always() && github.event_name == 'schedule' && (needs.reachability.result == 'failure' || needs.live_tests.result == 'failure' || needs.reachability.outputs.failed == 'true')
+    # Refresh an existing issue on recovery too, so the next failure gets a
+    # fresh first-seen date. A healthy run never creates a new issue.
+    if: always() && github.event_name == 'schedule'
     steps:
       - uses: actions/github-script@v9
+        id: issue
         # The probe report is multi-line free text built partly from upstream
         # responses. It is passed through env rather than interpolated into the
         # script body, where a backtick or `${` would break out of the literal.
         env:
           PROBE_REPORT: ${{ needs.reachability.outputs.report }}
+          PROBE_FAILED: ${{ needs.reachability.outputs.failed }}
           REACHABILITY_RESULT: ${{ needs.reachability.result }}
           LIVE_RESULT: ${{ needs.live_tests.result }}
           LIVE_STATUS: ${{ needs.live_tests.outputs.status }}
@@ -129,46 +317,111 @@ jobs:
           script: |
             const title = 'Upstream contract check failing';
             const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-            const report = process.env.PROBE_REPORT || '(no reachability report)';
+            const noAccount = process.env.LIVE_STATUS === 'no_account';
+            if (noAccount) core.info('live suite not run: no CI account configured');
+            const failed = process.env.PROBE_FAILED === 'true' ||
+              process.env.REACHABILITY_RESULT === 'failure' || process.env.LIVE_RESULT === 'failure';
+            const recovered = process.env.PROBE_FAILED === 'false' &&
+              process.env.REACHABILITY_RESULT === 'success' && process.env.LIVE_RESULT === 'success' &&
+              process.env.LIVE_STATUS === 'passed';
+
+            // Reuse one rolling issue so a prolonged outage does not create a new
+            // issue every morning.
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'all',
+              sort: 'created',
+              direction: 'desc',
+              labels: 'upstream-drift',
+              per_page: 100,
+            });
+            const matching = issues.filter(issue => issue.title === title && !issue.pull_request &&
+              issue.labels?.some(label => (label.name || label) === 'upstream-drift'));
+            const existing = matching.find(issue => issue.state === 'open') ||
+              matching.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))[0];
+            const trackingOnly = !failed && existing?.state === 'closed' &&
+              process.env.REACHABILITY_RESULT === 'success' && process.env.PROBE_FAILED === 'false';
+            if (!failed && !recovered && !trackingOnly) return;
+
+            const today = new Date().toISOString().slice(0, 10);
+            const validDate = value => {
+              if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value < '0001-01-01') return false;
+              const stamp = Date.parse(value + 'T00:00:00Z');
+              return Number.isFinite(stamp) && new Date(stamp).toISOString().slice(0, 10) === value && value <= today;
+            };
+            const statusMarker = body => {
+              const marker = [...body.matchAll(/<!-- upstream-source-status: (.*?) -->/g)].at(-1);
+              if (!marker) return null;
+              try {
+                const state = JSON.parse(marker[1]);
+                return state && typeof state === 'object' && !Array.isArray(state) && Object.values(state).every(validDate) ? marker[0] : null;
+              } catch { return null; }
+            };
+            const recoveryDate = body => {
+              const value = [...body.matchAll(/<!-- upstream-recovered-at: (.*?) -->/g)].at(-1)?.[1];
+              return validDate(value) ? value : null;
+            };
+            const trustedSnapshot = comment => {
+              const body = comment.body || '';
+              return comment.user?.login === 'github-actions[bot]' && body.startsWith('<!-- upstream-report-snapshot -->\n') &&
+                statusMarker(body) !== null && (!body.includes('<!-- upstream-recovered-at:') || recoveryDate(body) !== null);
+            };
+            const sourceDates = body => {
+              const marker = statusMarker(body);
+              return marker ? JSON.parse(marker.match(/<!-- upstream-source-status: (.*?) -->/)[1]) : null;
+            };
+            const sameDates = (left, right) => left && right &&
+              Object.keys(left).length === Object.keys(right).length &&
+              Object.entries(left).every(([key, value]) => right[key] === value);
+            const currentDates = trackingOnly ? sourceDates(process.env.PROBE_REPORT || '') : null;
+            if (trackingOnly && !currentDates) return;
+            let previous = existing?.body || '';
+            if (existing) {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                ...context.repo, issue_number: existing.number, per_page: 100,
+              });
+              const snapshot = comments.filter(trustedSnapshot).at(-1);
+              previous = snapshot?.body || previous;
+            }
+            if (trackingOnly && sameDates(currentDates, sourceDates(previous)) &&
+                sameDates(currentDates, sourceDates(existing.body || ''))) return;
+            const recoveredAt = recoveryDate(previous) || today;
+            const report = process.env.PROBE_REPORT || ['(no reachability report)', statusMarker(previous) || ''].join('\n');
             const body = [
-              'The scheduled upstream contract check did not pass. One of the third-party',
-              'surfaces this server depends on has changed, moved, or gone down.',
+              '<!-- upstream-report-snapshot -->',
+              failed ? 'The scheduled upstream contract check did not pass.' : recovered
+                ? 'The scheduled upstream contract check passed.' : 'The scheduled upstream contract check updated source tracking.',
               '',
               `- reachability job: **${process.env.REACHABILITY_RESULT}**`,
               `- live integration job: **${process.env.LIVE_STATUS || process.env.LIVE_RESULT}**`,
+              ...(noAccount ? ['- live suite not run: no CI account configured'] : []),
               ...(process.env.ZLIB_BLOCKED === 'true'
                 ? [`- Z-Library reachability probe reported an anti-bot wall on ${process.env.ZLIB_PROBE_DOMAIN}; live suite skipped.`]
                 : []),
               `- run: ${runUrl}`,
               '',
-              '<details><summary>Reachability report</summary>',
-              '',
-              '```',
               report,
-              '```',
               '',
-              '</details>',
-              '',
-              'Unit tests mock these calls and will stay green, so triage from the run log.',
+              ...(recovered ? [`Recovered: ${recoveredAt} (UTC)`] : []),
+              ...(!failed && (recovered || recoveryDate(previous)) ? [`<!-- upstream-recovered-at: ${recoveredAt} -->`, ''] : []),
+              'Unit tests mock these calls and will stay green, so triage from the report above or the run artifact.',
             ].join('\n');
 
-            // Reuse one rolling issue so a prolonged outage does not create a new
-            // issue every morning.
-            const existing = await github.rest.issues.listForRepo({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              state: 'open',
-              labels: 'upstream-drift',
-            });
-
-            if (existing.data.length > 0) {
+            if (existing) {
+              // Persist state before updating/closing so an interrupted update
+              // can be retried without losing recovery or source dates.
               await github.rest.issues.createComment({
+                ...context.repo, issue_number: existing.number, body,
+              });
+              await github.rest.issues.update({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
-                issue_number: existing.data[0].number,
+                issue_number: existing.number,
                 body,
+                state: failed ? 'open' : 'closed',
               });
-            } else {
+            } else if (failed) {
               await github.rest.issues.create({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
@@ -177,3 +430,52 @@ jobs:
                 labels: ['upstream-drift'],
               });
             }
+
+
+  source_health:
+    name: Publish source-health report
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    needs: [reachability, live_tests]
+    if: always() && github.event_name == 'schedule'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: false
+      # Attempt-specific names prevent a rerun from relabeling older evidence.
+      - name: Read this attempt's probe evidence
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: upstream-source-health-probe-${{ github.run_attempt }}
+          path: health-input/probe
+      - name: Read this attempt's authenticated evidence
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: upstream-source-health-live-${{ github.run_attempt }}
+          path: health-input/live
+      - name: Write versioned source-health JSON
+        id: health
+        if: always()
+        env:
+          REACHABILITY_RESULT: ${{ needs.reachability.result }}
+          REACHABILITY_ATTEMPT: ${{ needs.reachability.outputs.attempt }}
+          PROBE_OUTCOME: ${{ needs.reachability.outputs.probe_outcome }}
+          LIVE_RESULT: ${{ needs.live_tests.result }}
+          LIVE_ATTEMPT: ${{ needs.live_tests.outputs.attempt }}
+          LIVE_STATUS: ${{ needs.live_tests.outputs.status }}
+          LIVE_OUTCOME: ${{ needs.live_tests.outputs.outcome }}
+          LIVE_STARTED: ${{ needs.live_tests.outputs.execution_started }}
+          LIVE_PYTEST_EXIT_CODE: ${{ needs.live_tests.outputs.pytest_exit_code }}
+          UPSTREAM_RELIED_SOURCES: ${{ vars.UPSTREAM_RELIED_SOURCES || 'zlibrary,libgen' }}
+        run: python3 scripts/source_health_report.py
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: upstream-source-health-v1-${{ github.run_attempt }}
+          path: source-health.v1.json
+          if-no-files-found: error
+          retention-days: 30

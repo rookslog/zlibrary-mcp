@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { Rehearsal } from '../rehearsal/harness.js';
 import { snapshotSource } from '../rehearsal/source-identity.js';
-import { dataOf, rowsOf, identity } from './oracles.js';
+import { dataOf, selectableRows, identity } from './oracles.js';
 import { gitRead, pinnedInputs, verifyBuildArtifacts, artifactProofErrors } from './build-proof.js';
 export { gitRead, verifyBuildArtifacts } from './build-proof.js';
 import { verifyNodeRuntime, nodeProofErrors } from './node-runtime.js';
@@ -170,9 +170,7 @@ export class EvaluationServer {
           ['search', 'get_book', 'download', 'get_limits', 'get_history'].sort().join(',')
       )
         throw new Error('B must advertise exactly the five specified tools');
-      s.tools = s.rawTools.filter(
-        (t) => arm.history || !['get_history', 'get_download_history'].includes(t.name),
-      );
+      s.tools = s.listTools();
       s.measurement = {
         count: s.tools.length,
         serializedCharacters: JSON.stringify({ tools: s.tools }).length,
@@ -204,6 +202,11 @@ export class EvaluationServer {
       await s.close();
       throw e;
     }
+  }
+  listTools() {
+    return this.rawTools.filter(
+      (t) => this.arm.history || !['get_history', 'get_download_history'].includes(t.name),
+    );
   }
   async assertNodeIdentity() {
     const evaluator = await verifyEvaluatorIdentity(),
@@ -251,7 +254,7 @@ export class EvaluationServer {
       Middlemarch: row?.source === 'libgen' ? 304 : 210,
       'On Liberty': row?.source === 'libgen' ? 305 : 211,
     };
-    c.fixtureId = row?.id ?? fixtureTitles[row?.title];
+    c.fixtureId = row?.id ?? row?.identifiers?.id ?? fixtureTitles[row?.title];
     c.observedSelection = args.ref
       ? this.refRows.has(args.ref)
       : args.bookDetails
@@ -262,11 +265,49 @@ export class EvaluationServer {
       c.reply = await this.client.callTool({ name, arguments: args }, undefined, {
         timeout: 25000,
       });
+      if (!this.arm.history && name === 'get_limits') {
+        // This ablation belongs to the evaluator. Keep the product reply intact,
+        // and filter both MCP representations before tracing or returning it.
+        const hideHistory = (data) => {
+          const capability = data?.sources?.zlibrary;
+          if (Array.isArray(capability?.operations))
+            capability.operations = capability.operations.filter((op) => op !== 'history');
+          return data;
+        };
+        c.reply = structuredClone(c.reply);
+        if (c.reply.structuredContent) hideHistory(c.reply.structuredContent);
+        c.reply.content = c.reply.content?.map((block) => {
+          if (block.type !== 'text') return block;
+          try {
+            return { ...block, text: JSON.stringify(hideHistory(JSON.parse(block.text))) };
+          } catch {
+            // Diagnostic text is not a capability payload.
+            return block;
+          }
+        });
+      }
       const data = dataOf(c.reply);
-      for (const r of rowsOf(data)) {
-        this.observed.set(canonicalRow(r), r);
-        this.rows.set(identity(r), r);
-        if (r.ref) this.refRows.set(r.ref, r);
+      for (const r of selectableRows(data)) {
+        const observed = r.ref ? {...r, ...this.refRows.get(r.ref)} : r;
+        this.observed.set(canonicalRow(observed), observed);
+        this.rows.set(identity(observed), observed);
+        if (observed.ref) this.refRows.set(observed.ref, observed);
+      }
+      if (
+        name === 'get_book' && row && !c.reply.isError && !data.error &&
+        data.ref === args.ref && data.source === row.source
+      ) {
+        // Refresh only an already observed ref, from that exact copy's detail.
+        const fresh = {...row, ...data, ref: args.ref, source: row.source};
+        this.refRows.set(args.ref, fresh);
+        this.rows.set(identity(fresh), fresh);
+        c.selected = fresh;
+        for (const copy of [...(data.other_copies ?? []), ...(data.likely_editions ?? [])]) {
+          if (typeof copy.ref !== 'string' || typeof copy.source !== 'string') continue;
+          const own = {...copy, ...this.refRows.get(copy.ref)};
+          this.refRows.set(copy.ref, own);
+          this.rows.set(identity(own), own);
+        }
       }
       if (!this.arm.textCopy && c.reply.structuredContent) c.reply = { ...c.reply, content: [] };
       return c.reply;

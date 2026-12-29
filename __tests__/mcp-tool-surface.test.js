@@ -1,3 +1,4 @@
+import './helpers/environment-login.js';
 import { jest, test, expect, beforeEach, afterEach } from '@jest/globals';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -8,7 +9,7 @@ jest.unstable_mockModule('../lib/venv-manager.js', () => ({ getManagedPythonPath
 jest.unstable_mockModule('../lib/python-runner.js', () => ({ runPythonBridge: run, LONG_BRIDGE_TIMEOUT_MS: 2400000 }));
 const { createServer } = await import('../dist/index.js');
 let server, client, previous;
-const book = { id: '1', hash: 'abc', title: 'Book', author: 'Author', extension: 'pdf', source: 'zlibrary' };
+const book = { id: '1', hash: 'abc', title: 'Book', author: 'Author', year: 1950, language: 'English', extension: 'pdf', source: 'zlibrary' };
 const encode = value => [JSON.stringify({ content: [{ type: 'text', text: JSON.stringify(value) }] })];
 beforeEach(async () => {
   previous = { ...process.env };
@@ -22,11 +23,11 @@ beforeEach(async () => {
 });
 afterEach(async () => { await client.close(); await server.close(); process.env = previous; });
 const call = async (name, args = {}) => (await client.callTool({ name, arguments: args })).structuredContent;
-test('tools/list stays under 6500 characters with success/error output schemas', async () => {
+test('tools/list stays under 9200 characters with success/error output schemas', async () => {
   const list = await client.listTools();
-  expect(JSON.stringify(list).length).toBeLessThan(6500);
-  expect(JSON.stringify(list).length).toBe(6493);
-  expect(ERROR_CODES).toHaveLength(19);
+  expect(JSON.stringify(list).length).toBeLessThan(9200);
+  expect(JSON.stringify(list).length).toBe(9166);
+  expect(ERROR_CODES).toHaveLength(18);
   expect(list.tools.map(t => t.name)).toEqual(['search', 'get_book', 'download', 'get_limits', 'get_history']);
   for (const t of list.tools) expect(t.outputSchema.oneOf).toHaveLength(2);
 });
@@ -136,7 +137,7 @@ test('every advertised input field is exercised through SDK calls with literal b
   run.mockImplementation(async (_script, options) => {
     switch (options.args[0]) {
       case 'search':
-        return encode({ books: [book] });
+        return encode({ books: Array.from({length:50}, (_,i)=>({...book,id:String(i+1)})) });
       case 'get_book_metadata_complete':
         return encode({ description: 'Details' });
       case 'acquire_book':
@@ -164,8 +165,8 @@ test('every advertised input field is exercised through SDK calls with literal b
     return reply.structuredContent;
   };
   const searchArgs = {
-    query: 'title',
-    author: 'Writer',
+    query: 'Book',
+    author: 'Author',
     sources: ['zlibrary'],
     exact: true,
     year_from: 1900,
@@ -175,19 +176,24 @@ test('every advertised input field is exercised through SDK calls with literal b
     limit: 1,
   };
   const searchPayload = {
-    query: 'title',
-    author: 'Writer',
+    query: 'Book',
+    author: 'Author',
     exact: true,
     from_year: 1900,
     to_year: 2000,
     languages: ['english'],
     extensions: ['pdf'],
-    count: 1,
+    count: 50,
     page: 1,
   };
   const first = await exercise('search', searchArgs, 'search', searchPayload);
   expect(first.next_cursor).toEqual(expect.any(String));
-  await exercise('search', { cursor: first.next_cursor }, 'search', { ...searchPayload, page: 2 });
+  const beforeSlice = run.mock.calls.length;
+  const slice = await call('search', { cursor: first.next_cursor });
+  expect(slice.rows).toHaveLength(1);
+  expect(run.mock.calls).toHaveLength(beforeSlice);
+  expect(await call('search', { cursor: first.next_cursor })).toEqual(slice);
+  fixtures.push({ name: 'search', args: { cursor: first.next_cursor } });
   const ref = first.rows[0].ref;
   const details = await exercise('get_book', { ref }, 'get_book_metadata_complete', {
     book_id: '1',
@@ -202,11 +208,11 @@ test('every advertised input field is exercised through SDK calls with literal b
       book_details: book,
       output_dir: '/offline',
       filename: 'chosen.epub',
-      request: { ref, query: 'title Writer' },
+      request: { ref, query: 'Book Author' },
     },
     2400000,
   );
-  expect(receipt).toEqual(downloadReply);
+  expect(receipt).toEqual({...downloadReply,source:'zlibrary'});
   const limits = await exercise(
     'get_limits',
     { mode: 'live', sources: ['zlibrary'] },
@@ -267,10 +273,10 @@ test('cancelling an in-flight SDK request aborts that runner signal and leaves t
   ).toHaveLength(1);
   expect(run.mock.calls.at(-1)[2].signal.aborted).toBe(false);
 });
-test('search forwards all normalized filters, author, limit and page through the real facade', async () => {
+test('search forwards all normalized filters, author, candidate-window count and page through the real facade', async () => {
   run.mockResolvedValue(encode({ books: [book] }));
-  const result = await call('search', { query: 'title', author: 'Writer', sources: ['zlibrary'], exact: true, year_from: 1900, year_to: 2000, languages: ['english'], formats: ['pdf'], limit: 3 });
-  expect(JSON.parse(run.mock.calls[0][1].args[1])).toEqual({ query: 'title', author: 'Writer', exact: true, from_year: 1900, to_year: 2000, languages: ['english'], extensions: ['pdf'], count: 3, page: 1 });
+  const result = await call('search', { query: 'Book', author: 'Author', sources: ['zlibrary'], exact: true, year_from: 1900, year_to: 2000, languages: ['english'], formats: ['pdf'], limit: 3 });
+  expect(JSON.parse(run.mock.calls[0][1].args[1])).toEqual({ query: 'Book', author: 'Author', exact: true, from_year: 1900, to_year: 2000, languages: ['english'], extensions: ['pdf'], count: 50, page: 1 });
   expect(result.rows[0]).toMatchObject({ title: 'Book', source: 'zlibrary' });
   expect(result.rows[0].id).toBeUndefined();
 });
@@ -333,15 +339,16 @@ test('get_book subprocess failure retains selected source and sanitized timeout 
   expect(run.mock.calls.at(-1)[1].args[0]).toBe('get_book_metadata_complete');
 });
 
-test.each(['search', 'get_history'])('%s rejects empty cursor through RefStore before configuration or bridge work', async name => {
+test.each(['search', 'get_history'])('%s rejects empty cursor through its handle owner before configuration or bridge work', async name => {
   run.mockResolvedValue(encode([]));
   const configured = jest.spyOn(server.tools, 'configured');
-  const resolve = jest.spyOn(server.tools.refs, 'get');
+  const resolve = name === 'search' ? jest.spyOn(server.tools.searches, 'page') : jest.spyOn(server.tools.refs, 'get');
   try {
     const reply = await client.callTool({ name, arguments: { cursor: '' } });
     expect(run.mock.calls.length).toBe(0);
     expect(configured).not.toHaveBeenCalled();
-    expect(resolve).toHaveBeenCalledWith('', 'c');
+    if(name === 'search') expect(resolve).toHaveBeenCalledWith('', expect.any(Object));
+    else expect(resolve).toHaveBeenCalledWith('', 'c');
     expect(reply.isError).toBe(true);
     expect(reply.structuredContent.error).toMatchObject({
       code: 'invalid_argument', operation: name, message: 'Reference has the wrong kind.', retry: 'no',
@@ -374,23 +381,21 @@ test.each(['search', 'get_history'])('%s still rejects empty or nonempty cursor 
   expect(run.mock.calls.length).toBe(0);
 });
 
-test.each(['search', 'get_history'])('%s retains valid cursor-only page forwarding and exact lost-reply replay', async name => {
+test.each(['search', 'get_history'])('%s retains its cursor-only page and lost-reply contract', async name => {
   run.mockImplementation(async (_script, options) => {
     const { page } = JSON.parse(options.args[1]);
     const row = { ...book, id: String(page), title: `Page ${page}` };
-    return encode(name === 'search' ? { books: [row] } : [row]);
+    return encode(name === 'search' ? { books: page === 1 ? Array.from({length:50},(_,i)=>({...row,id:`first-${i}`})) : [row] } : [row]);
   });
-  const first = await call(name, name === 'search' ? { query: 'Book', sources: ['zlibrary'], limit: 1 } : { limit: 1 });
+  const first = await call(name, name === 'search' ? { query: 'Book', sources: ['zlibrary'], limit: 50 } : { limit: 1 });
   expect(first.next_cursor).toBeDefined();
   const lost = await call(name, { cursor: first.next_cursor });
   const replay = await call(name, { cursor: first.next_cursor });
   expect(lost.rows[0].title).toBe('Page 2');
   expect(replay).toEqual(lost);
-  expect(run.mock.calls.map(c => [c[1].args[0], JSON.parse(c[1].args[1]).page])).toEqual([
-    [name === 'search' ? 'search' : 'get_download_history', 1],
-    [name === 'search' ? 'search' : 'get_download_history', 2],
-    [name === 'search' ? 'search' : 'get_download_history', 2],
-  ]);
+  const expected = [[name === 'search' ? 'search' : 'get_download_history', 1], [name === 'search' ? 'search' : 'get_download_history', 2]];
+  if(name === 'get_history') expected.push(['get_download_history',2]);
+  expect(run.mock.calls.map(c => [c[1].args[0], JSON.parse(c[1].args[1]).page])).toEqual(expected);
 });
 
 test.each([true, false])('download lease contention issued=%s has bounded retry/estimate semantics and no automatic retry', async issued => {
@@ -530,4 +535,139 @@ test('lazy-v2 actual API/tool corruption is internal/no, issued after handoff, i
   expect(grants).toBe(1);
   expect(logins).toBe(1);
   expect(JSON.stringify(failed)).not.toContain('private-canary');
+});
+
+// This is the actual stderr contract emitted by Python main for a business failure.
+function rejectBusinessReply() {
+  throw Object.assign(new Error('Python exited with code 1'), {
+    exitCode: 1,
+    stderr: JSON.stringify({
+      error: 'EAPI request failed (ambiguous_status)',
+      type: 'RuntimeError',
+      details: { reason: 'protocol_error' },
+      diagnostics: {
+        failure_kind: 'ambiguous_status',
+        attempt: 1,
+        refresh_count: 0,
+        request_id: '12345678-1234-4123-8123-123456789012',
+      },
+    }),
+  });
+}
+
+test.each([
+  ['search', { query: 'Book', sources: ['zlibrary'] }],
+  ['get_history', {}],
+])('%s reports an unsuccessful business reply as a public failure', async (name, args) => {
+  run.mockImplementation(async () => rejectBusinessReply());
+  const reply = await client.callTool({ name, arguments: args });
+  expect(reply.isError).toBe(true);
+  expect(reply.structuredContent).not.toHaveProperty('rows');
+  expect(reply.structuredContent.error).toMatchObject({
+    code: 'provider_error',
+    detail: { reason: 'protocol_error' },
+    attempts: expect.arrayContaining([
+      expect.objectContaining({ source: 'zlibrary', reason: 'protocol_error' }),
+    ]),
+  });
+  expect(reply.structuredContent.error.attempts.find(a => a.source === 'zlibrary'))
+    .toMatchObject(name === 'search' ? { state: 'failed' } : { outcome: 'failed' });
+  expect(JSON.parse(reply.content[0].text)).toEqual(reply.structuredContent);
+  expect(run).toHaveBeenCalledTimes(1);
+});
+
+test('successful empty search and history are answered, not failures', async () => {
+  run.mockImplementation(async (_script, options) =>
+    encode(options.args[0] === 'search' ? { books: [] } : []),
+  );
+  const search = await client.callTool({
+    name: 'search', arguments: { query: 'Book', sources: ['zlibrary'] },
+  });
+  expect(search.isError).not.toBe(true);
+  expect(search.structuredContent).toMatchObject({
+    rows: [], all_answered: true, sources: { zlibrary: { state: 'empty', rows: 0 } },
+  });
+  const history = await client.callTool({ name: 'get_history', arguments: {} });
+  expect(history.isError).not.toBe(true);
+  expect(history.structuredContent.rows).toEqual([]);
+  expect(run).toHaveBeenCalledTimes(2);
+});
+
+test('mixed search retains other rows while marking the business failure as failed', async () => {
+  run.mockImplementation(async (_script, options) => {
+    if (options.args[0] === 'search') rejectBusinessReply();
+    return encode({ books: [{ ...book, source: 'libgen', title: 'Other book' }] });
+  });
+  const reply = await client.callTool({
+    name: 'search', arguments: { query: 'Book', sources: ['zlibrary', 'libgen'] },
+  });
+  expect(reply.isError).not.toBe(true);
+  expect(reply.structuredContent).toMatchObject({
+    rows: [expect.objectContaining({ source: 'libgen', title: 'Other book' })],
+    all_answered: false,
+    sources: {
+      zlibrary: { state: 'failed', reason: 'protocol_error' },
+      libgen: { state: 'rows', rows: 1 },
+    },
+  });
+  expect(run).toHaveBeenCalledTimes(2);
+});
+
+test('mixed search with an unsuccessful business reply and an empty source fails', async () => {
+  run.mockImplementation(async (_script, options) => {
+    if (options.args[0] === 'search') rejectBusinessReply();
+    return encode({ books: [] });
+  });
+  const reply = await client.callTool({
+    name: 'search', arguments: { query: 'Book', sources: ['zlibrary', 'libgen'] },
+  });
+  expect(reply.isError).toBe(true);
+  expect(reply.structuredContent).not.toHaveProperty('rows');
+  expect(reply.structuredContent.error).toMatchObject({
+    code: 'partial_failure',
+    attempts: expect.arrayContaining([
+      expect.objectContaining({
+        source: 'zlibrary', state: 'failed', reason: 'protocol_error',
+      }),
+      expect.objectContaining({ source: 'libgen', state: 'empty', rows: 0 }),
+    ]),
+  });
+  expect(JSON.parse(reply.content[0].text)).toEqual(reply.structuredContent);
+  expect(run).toHaveBeenCalledTimes(2);
+});
+
+test('business failure in memory mode validates next call without refreshing or retrying', async () => {
+  process.env.ZLIBRARY_SESSION_MODE = 'memory';
+  process.env.ZLIBRARY_EMAIL = 'business-fixture@example.test';
+  const actions = [];
+  let fail = true;
+  run.mockImplementation(async (_script, _options, transport) => {
+    const input = transport.sessionInput;
+    actions.push(input.action);
+    const session = {
+      ...input,
+      domain: 'offline.example.test',
+      remix_userid: '7',
+      remix_userkey: 'fake-private-business-cookie',
+    };
+    if (input.action === 'login' || input.action === 'validate') {
+      transport.onSession(session);
+      return encode({ authenticated: true });
+    }
+    if (fail) {
+      transport.onSession({ ...session, validate_next: true });
+      rejectBusinessReply();
+    }
+    return encode([]);
+  });
+  const first = await client.callTool({ name: 'get_history', arguments: {} });
+  expect(first.isError).toBe(true);
+  expect(first.structuredContent.error.code).toBe('provider_error');
+  expect(actions).toEqual(['login', 'operation']);
+  expect(JSON.stringify(first)).not.toContain('fake-private-business-cookie');
+  fail = false;
+  const next = await client.callTool({ name: 'get_history', arguments: {} });
+  expect(next.isError).not.toBe(true);
+  expect(next.structuredContent.rows).toEqual([]);
+  expect(actions).toEqual(['login', 'operation', 'validate', 'operation']);
 });

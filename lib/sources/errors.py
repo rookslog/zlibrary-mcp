@@ -25,6 +25,7 @@ REASON_TEXT = {
     "tls_error": "accepted the connection but the TLS handshake failed",
     "read_timeout": "accepted the connection but sent no response before the deadline",
     "search_timeout": "did not finish the search before the deadline",
+    "mirror_slice_exhausted": "was not searched because its mirror slice could not admit a search",
     "http_error": "returned an HTTP error",
     "quota_exhausted": "has no downloads left on this account today",
     "protocol_error": "returned a malformed response",
@@ -54,6 +55,25 @@ UNREACHABLE_REASONS = frozenset(
         "tls_error",
     }
 )
+
+
+class SourceConfigurationError(ValueError):
+    """An operator deadline setting prevents source-walk admission."""
+
+    def __init__(self, message: str, *, variable: Optional[str] = None):
+        super().__init__(message)
+        self.variable = (
+            variable
+            if variable in ("PYTHON_BRIDGE_TIMEOUT", "PYTHON_BRIDGE_LONG_TIMEOUT")
+            else None
+        )
+
+    def to_dict(self):
+        return {
+            "reason": "configuration_error",
+            "request_issued": False,
+            **({"variable": self.variable} if self.variable else {}),
+        }
 
 
 class SourceError(Exception):

@@ -9,18 +9,214 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.0.0] - YYYY-MM-DD
 
+### Added
+
+- `zlibrary login`, `status`, `logout`, and `mcp` commands, including hidden
+  credential prompts, `--password-stdin`, and secret-free JSON status. Both
+  the existing `zlibrary-mcp` bin and no-argument entrypoint still start MCP.
+- A Python-owned POSIX file login backend with private permissions, atomic
+  replacement, writer locking, and increasing generations. Saved logins take
+  precedence over environment credentials when usable, unless `ZLIBRARY_PREFER_ENV=1`.
+  Explicit refusal rereads a newer key for the same identity and retries once;
+  an in-flight saved session never switches to an environment password. Expiry
+  remains unknown. Keychain and Python environment relocation remain deferred.
+
+### Changed
+
+- The first command-line argument must name `login`, `status`, `logout`, or `mcp`;
+  unrecognized commands now exit with an option error instead of starting MCP.
+- Requests carrying EAPI credentials, legacy session cookies or Anna's fast-download
+  key now refuse automatic redirects, including same-host and file-host redirects.
+  EAPI refusals expose `RedirectRefusedError` with the HTTP status and a bounded
+  destination hostname; Anna's API refusal detail contains only the status.
+- After a refused redirect, connection failure/timeout, anti-bot wall or non-JSON
+  login reply, the login walk tries only untried configured hosts that pass the
+  unauthenticated probe. If initial probes all fail, one initial login still
+  surfaces the error; no subsequent failed-probe host receives the password.
+  Authentication rejection, other HTTP errors and explicit domain pins stop the walk.
+- Redirect refusals use the `redirect_refused` health code and retain host-failure
+  breaker treatment. A download refusal reports `detail.reason: http_error` while
+  retaining its existing public error code and quota-sensitive retry advice.
+- `ANNAS_SECRET_KEY` now also signs in to Anna's Archive for search, so the key
+  is sent by POST to `/account/` on the configured origin. It previously served
+  fast downloads only. Without a key, search stays anonymous.
+- `get_limits` reports `member_key_configured` and `member_session` for the
+  Anna's Archive source.
+- Anna's Archive pages with no result rows and no recognised "No files found."
+  marker now return an "Unrecognised page" error instead of empty results,
+  including for anonymous users.
+
+### Fixed
+
+- Z-Library downloads now refuse recognisable leading HTML before publication
+  or receipt completion, regardless of content type: within the first 4,096
+  bytes, after an optional UTF-8 BOM and leading whitespace, a case-insensitive
+  `<!doctype` followed by whitespace and `html`, or `<html`, `<head`,
+  `<body` or `<script` followed by whitespace or `>`. A leading comment
+  also causes refusal unless complete leading comments and whitespace are
+  followed directly by the case-sensitive `<FictionBook` root name followed
+  by whitespace or `>` within that window. This refuses comment-led text in
+  every format except for the FictionBook signature. The same byte check
+  applies to shared LibGen/Anna's transfers, which now accept comment-led
+  FictionBook files (previously refused) subject to catalogue MD5 matching.
+  This is not general document validation; Z-Library reports a provider
+  protocol error without automatic retry.
+- Z-Library search and account history distinguish HTTP 200 business replies
+  with `success: 0` (or `false`), other than recognised authentication
+  refusals, from successful empty results.
+  These refusals are source failures (`provider_error`, reason `protocol_error`; a
+  well-formed refusal, not a malformed body) without exposing provider prose
+  or refreshing the session; ordinary non-200 HTTP errors still use
+  `http_error`, and recognised authentication refusals and block pages keep
+  their existing handling. Mixed-source searches retain the other sources' rows.
+  These refusals neither add to nor clear the EAPI circuit breaker's failure
+  count, and do not close an open circuit during a recovery probe.
+- Built-in sources' local year filters and retained detail evidence use the raw
+  catalogue year, so ambiguous numeric strings count as unknown rather than
+  passing or failing a range check.
+  Unfiltered numeric year displays are unchanged.
+- Non-EAPI bridge failure envelopes stay within the 2,048-byte parser limit.
+  Oversized diagnostics drop free text, replace invalid hostnames, and retain
+  classification and dependency-health evidence for source failures. A compacted
+  failure may list fewer attempts than were actually made.
+
+- Remaining caller budgets are rounded down to whole milliseconds before bridge
+  dispatch; a nonpositive remainder stops the call. Metadata cancellation remains
+  cancellation and starts no provider work.
+- Logout preserves a saved generation when rebuilding a missing counter and
+  reports the repair with restart advice. Account switches discard stale quota
+  estimates, including delayed updates from earlier accounts.
+- Empty existing login counters require explicit logout repair and restart advice;
+  newly created private locks initialize their counter before use.
+- Account metadata lookup consumes the caller's time budget. Exhausted calls
+  stop before dispatch; subsequent work receives only the remaining time.
+- A renewed saved key's transport failure retains its own diagnosis, without
+  inheriting the earlier key refusal. CLI login reports bounded redirect refusal
+  text without inviting another attempt; wrong-password text remains unchanged.
+- `status` never logs in with an environment password; it reports that origin
+  as not checked. Login prepares its locked write before requesting credentials,
+  bounds lock waits, and refuses unsupported storage before contacting the site.
+  Logout repairs invalid generation history and removes interrupted-save files.
+- Metadata lookup failures preserve local receipt reuse while refusing child
+  password login. Local account-state failures retain their advice without
+  claiming provider requests or missing configured credentials. Saved keys stay
+  in Python even when a same-identity environment session races a new login;
+  saved identities are scrubbed from diagnostic values.
+- Login and logout recover corrupt login JSON while preserving private-file
+  checks and generation history. Unsafe ownership, modes, links, and hardlinks
+  remain refused.
+- Symlinks at or above the state root are supported; no-follow checks remain on
+  the project-owned directories and files.
+- Unusable saved storage no longer prevents environment authentication or an
+  unconfigured account result. Closed notices report the problem in status;
+  absent storage stays silent. Saved-session renewal still stops on an unusable
+  store without switching to an environment password.
+- Scheduled source-health reports separate unauthenticated reachability from
+  authenticated coverage, bind retained outputs to their job attempts and preserve
+  missing or contradictory evidence. Authenticated report input contains only
+  counts and fixed flags. Probe exception types distinguish transport/server
+  failures from contract changes.
+
+- Source downloads persist decoded chunks without waiting for a full buffer,
+  preserving partial tails. New high-water gain accumulates
+  across attempts; each 64 KiB credit resets the no-progress count. Repeated
+  prefixes, gzip restarts and tiny ranges cannot repeatedly earn credit;
+  every retry is paced by 250 ms. Encoded drops still restart from zero, and
+  staged bytes survive Range 500/502/503/504 replies.
+- With another candidate remaining, known-length source transfers yield when
+  their projected remainder plus retry wait exceeds 1.5 times the chain time
+  left. If all later candidates fail, return once to each guard-abandoned
+  resolved URL in order without its guard, re-resolution or another keyed quota
+  spend.
+  The return restarts its stage at zero under the original deadline and retains
+  the original quota observation. Lone/last candidates and unknown totals keep
+  the existing allowance; unknown totals can still hold the whole chain.
+- Guard decisions emit one numeric stderr record with net rate and time left.
+- A lone response repeatedly dropping after 5,000 bytes now reports
+  `partial_transfer` after three requests by default, rather than `protocol_error`
+  after one. The breaker treats `partial_transfer` as transient.
+- LibGen retries a wholly unresolved mirror walk once under the same deadline.
+- Known source sizes can extend the transfer allowance at a configurable
+  40 KiB/s floor up to a 3600s ceiling (or a higher configured base); the long
+  bridge default is now 3900s.
+  MD5, destination leases, receipts and keyed-source quota semantics are retained.
+- The shared long timer also extends Z-Library's EAPI acquisition transfer window
+  from about 2235s to 3735s by default, even without size scaling. Its per-read
+  timeout remains 60s; shorter caller/owner limits and cancellation still apply.
+- Source mirror walks share a `BOOK_SOURCE_WALK_BUDGET` deadline (default 165s)
+  across configured mirror attempts, without capping the fallback list. DNS and
+  TCP preflight share one aggregate `BOOK_SOURCE_PREFLIGHT_TIMEOUT` budget
+  (default 5s). Skipped mirrors carry `walk_budget_exhausted`, attributing local
+  budget exhaustion rather than declaring the host slow. The walk is clamped
+  below its owning bridge timer with overhead reserved; increase the walk
+  setting, or its owner if already clamped, to allow more time.
+  Each LibGen/Anna's search child has its own walk, not a whole-tool deadline.
+  Download resolution runs inside the 1500s source-chain base, size-scaled up to
+  the 3600s ceiling under the 3900000-ms long bridge owner; the resolution walk
+  is not an extra transfer allowance.
+- Source walks reject valid positive `PYTHON_BRIDGE_TIMEOUT` /
+  `PYTHON_BRIDGE_LONG_TIMEOUT` settings below 10000 ms before provider contact.
+  Current defaults are 240000 ms for ordinary bridge calls and 3900000 ms for
+  acquisition; malformed timer values still fall back to defaults. See
+  [timeout configuration](docs/RETRY_CONFIGURATION.md#multi-source-timeout-configuration).
+
+### Changed
+
+- Search now asks a reported set of sources together, rather than stopping at
+  the first with rows. Omitted sources use the locally resolved default set;
+  Anna's remains out of the unset default until its route is on. Refs #377.
+- Replies account for every registered source, freeze at a bounded comparison
+  wait and label incomplete answers. File rows group only equal catalogue MD5;
+  source-neutral fit ordering and selectable copies replace the routing block.
+- `exact` checks title-query and author phrases separately on every source.
+  Native Z-Library filters remain transmitted, with local examined-window
+  evidence for all active predicates and up to 50 candidates per source.
+- Search cursor replays are retained snapshots, including single-flight
+  memoized one-source refills. Whole-search LRU eviction and a 20-window bound
+  keep refs and cursors consistent. History continuation remains unchanged.
+- Detail replies expose bounded copy evidence and likely editions. Download
+  success names the selected source; failure can offer explicit alternatives
+  without substitution. Existing receipt identity and refusal rules remain.
+- Local limits report search defaults, wait, preferences and read-only health
+  and admission state. Startup validates search wait and format settings.
+
+### Security
+
+- Updated locked dependencies body-parser, fast-uri, qs, Brotli and msgpack for
+  published advisories, and raised the audit-tool Filelock floor.
+- Security audit tooling now requires Python 3.11+ (CI uses 3.13); acquisition
+  and the Python 3.10 test lane remain supported. The audit command and its
+  failure policy are unchanged.
+
+### Added
+
+- Documented the [receipt v1 contract](docs/receipt-format.md) and its JSON Schema, validated against real offline intent and complete receipts.
+
 ### Breaking: five-tool acquisition interface
 
 - Replaced the old tool names with `search`, `get_book`, `download`, `get_limits`,
   `get_history`; old calls return typed migration errors without contacting providers.
-- Added ordered source routing, compact process-local refs, immutable replayable
-  cursors, bounded paging and consistent closed error envelopes with quota-aware retry hints.
+- Added compact process-local refs, replayable cursors, bounded paging and
+  consistent closed error envelopes with quota-aware retry hints.
 - Added no-network local source limits; account history remains distinct from local files.
-- Added optional `BOOK_SOURCE_DEFAULT_ORDER` (a comma-separated, distinct source
-  order). Without it, `search` requires explicit `sources` and otherwise returns
-  `sources_required`; there is no implicit preferred source.
-- Added `ZLIBRARY_OUTPUT_ROOT` as an optional allowed output root and default
-  download directory. Without it, downloads default to `./downloads`.
+- Added optional `BOOK_SOURCE_DEFAULT_ORDER` (a comma-separated, distinct default
+  set and copy-route tie preference), `BOOK_SOURCE_SEARCH_WAIT_MS` and
+  `BOOK_FORMAT_PREFERENCE`; there is no implicit preferred source.
+- **Breaking: download location.** Downloads are contained by default in the
+  platform data directory's `zlibrary-mcp/downloads`, configurable with absolute
+  `ZLIBRARY_OUTPUT_ROOT`. Relative `output_dir` values resolve under that root.
+  To retain the old location, set an absolute path, for example
+  `"ZLIBRARY_OUTPUT_ROOT": "/home/user/zlibrary-mcp/downloads"` in a JSON client
+  environment config. JSON does not expand `$PWD`; a literal `$PWD/downloads`
+  is relative and fails startup. Opt into outside absolute paths with
+  `ZLIBRARY_UNRESTRICTED_OUTPUT=1`. Traversal
+  components and caller home shorthand are refused before provider contact.
+  On POSIX, new directories are 0700; new artifacts and receipts are 0600, while
+  artifacts already present keep their mode on reuse; a receipt the server repairs
+  is rewritten as 0600. On Windows,
+  chmod only toggles read-only, not access-control permissions. Docker continues
+  using its mounted `/app/downloads`. See [migration](docs/interface-migration.md#download-location).
+- `downloadBookToFile` in `./lib/*` now resolves downloads under the output root.
 - Added intent/completion acquisition sidecars, SHA-256 re-hashing before reuse,
   cross-process destination locks and crash recovery before receipt finalization.
 - Retained the initial lease while leasing corrected-format canonical targets
@@ -71,14 +267,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Search and account-history result limits default to 10 and accept integers
   from 1 through 50; larger result sets use bounded process-local cursors (#173).
-- LibGen search and download mirror walks share one wall-clock deadline across
-  the configured mirror and `li → vg → la`, without truncating the candidate
-  list (PR #153, #152). `BOOK_SOURCE_WALK_BUDGET` defaults to 165 seconds and is
-  clamped below the owning ordinary/download bridge deadline. Unattempted
-  mirrors are reported as `walk_budget_exhausted`, not as a host timeout (#284).
-  DNS plus TCP preflight share one aggregate `BOOK_SOURCE_PREFLIGHT_TIMEOUT`
-  budget (default 5 seconds), rather than a fresh timeout for every address.
-  See the README environment table, `.env.example` and retry configuration.
 - Typed, bounded diagnostics for Z-Library (EAPI) and sign-in failures (#251,
   PR #285). A failed call's error may carry `error.detail.diagnostics` with exactly
   `failure_kind` (`auth_rejected`, `transport`, `wall`, `ambiguous_status`),
@@ -274,11 +462,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "keyless" into *keyed fast_download*, *operator-cookie slow_download*, and
   *machine-solved challenge*. The ambiguity had caused approved work to be recorded as
   cancelled. "Keyless" is now a banned term; prefer "key-free" (#98).
-- **Anna's Archive has exactly one supported download route: keyed `fast_download`.**
-  The operator-cookie route is dead rather than deferred — DDoS-Guard binds the challenge
-  cookie to the issuing IP inside `__ddg9_`, so a transplanted cookie is rejected
-  byte-for-byte identically to no cookie at all (#84). Guardrails for that route (#97)
-  are moot rather than deferred.
+- **Anna's Archive has exactly one server-side download route: keyed `fast_download`.**
+  The operator-cookie route is ruled out — DDoS-Guard binds the challenge cookie to the
+  issuing IP inside `__ddg9_`, so a transplanted cookie is rejected byte-for-byte
+  identically to no cookie at all (#84), and guardrails for that route (#97) are moot.
+  A browser-resident session on the operator's own machine is a separate route that this
+  does not rule out (#142); it is in scope but not part of this release.
 - Removed the vestigial `ts-jest` dev dependency, which was configured in
   `jest.config.js` but transformed nothing (#93).
 - Locked dependency updates include `@modelcontextprotocol/sdk` 1.25.3 → 1.32.1,
@@ -294,7 +483,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `source="annas"` came to hang inside LibGen's search.
 - An empty result from the legacy multi-source bridge means every provider
   answered and none matched. Its old `search_multi_source` MCP tool is removed;
-  the replacement `search` reports `routing.attempts` and typed failures.
+  the replacement `search` reports per-source lines and typed failures.
   Previously a network failure with fallback disabled also
   returned an empty list, making an outage indistinguishable from no results.
   This holds for partial walks too: one provider answering empty while another

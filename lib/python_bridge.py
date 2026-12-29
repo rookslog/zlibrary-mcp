@@ -61,6 +61,8 @@ from lib.auth_diagnostics import (
 
 # Import enhanced metadata extraction
 from lib import enhanced_metadata
+from lib.login_store import resolve as resolve_login, StoreError
+from lib.login_runtime import SavedLoginClient
 
 # Import multi-source router
 from lib.sources.router import SourceRouter
@@ -70,6 +72,7 @@ from lib.sources.errors import (
     ProviderResponseError,
     ProviderTimeoutError,
     ProviderUnreachableError,
+    SourceConfigurationError,
     SourceError,
 )
 from lib.sources.net import (
@@ -86,7 +89,13 @@ if zlibrary_src_path not in sys.path:
 from zlibrary.eapi import (
     EAPIClient,
     EAPIAuthenticationError,
+    HTMLDownloadError,
+    DOWNLOAD_SIGNATURE_BYTES,
+    signature_probe as _signature_probe,
+    looks_like_html as _looks_like_html,
     NonJSONResponseError,
+    DiamWallError,
+    RedirectRefusedError,
     sanitized_auth_token,
     normalize_eapi_book,
     normalize_eapi_search_response,
@@ -320,9 +329,11 @@ async def get_eapi_client() -> EAPIClient:
     return _eapi_client
 
 
-async def _validate_eapi_profile(client):
+async def _validate_eapi_profile(client, *, saved=False):
     profile = await client.get_profile()
     if isinstance(profile, dict) and profile.get("success") == 0:
+        if saved or isinstance(client, SavedLoginClient):
+            raise RuntimeError("Unexpected EAPI profile response; session retained")
         token = sanitized_auth_token(profile.get("error"))
         if any(
             secret and secret in token
@@ -345,14 +356,47 @@ async def _validate_eapi_profile(client):
         raise RuntimeError("Unexpected EAPI profile response; session retained")
 
 
+def _local_login_refusal(message, reason="login_state_changed", error_type=StoreError):
+    error = error_type(message)
+    error._eapi_local_refusal = True
+    error.reason = reason
+    return error
+
+
 async def initialize_eapi_client() -> EAPIClient:
     """Use the parent generation, or log in only for a parent acquisition/per-call."""
     global _eapi_client, _session_input
-    email = os.environ.get("ZLIBRARY_EMAIL")
-    password = os.environ.get("ZLIBRARY_PASSWORD")
+    if os.environ.get("ZLIBRARY_LOGIN_METADATA_REFUSED") == "1":
+        raise _local_login_refusal(
+            "Login metadata is unavailable; check Python setup and private permissions before retrying.",
+            "login_metadata_unavailable",
+        )
+    login = resolve_login()
+    if os.environ.get("ZLIBRARY_LOGIN_EXPECTED_ORIGIN") == "saved" and (
+        login.origin != "saved"
+        or login.identity != os.environ.get("ZLIBRARY_LOGIN_EXPECTED_IDENTITY")
+    ):
+        raise _local_login_refusal("Saved login changed; run zlibrary login and retry")
+    email = login.identity
+    password = login.password.reveal()
+    if login.origin == "saved":
+        if _session_input is not None:
+            raise _local_login_refusal(
+                "Private session identity cannot adopt a saved login; retry the operation.",
+                error_type=ValueError,
+            )
+        _eapi_client = SavedLoginClient(
+            login, os.environ.get("ZLIBRARY_EAPI_DOMAIN", "").strip() or None
+        )
+        _attach_eapi_session(_eapi_client)
+        return _eapi_client
     if not email or not password:
-        error = ValueError(
-            "ZLIBRARY_EMAIL and ZLIBRARY_PASSWORD environment variables required"
+        from lib.acquisition import AcquisitionError
+
+        error = AcquisitionError(
+            "configuration_error",
+            "Run zlibrary login or configure ZLIBRARY_EMAIL and ZLIBRARY_PASSWORD",
+            issued=False,
         )
         error._eapi_local_refusal = True
         raise error
@@ -404,6 +448,7 @@ def _publish_eapi_session():
     if (
         _session_input is None
         or _eapi_client is None
+        or isinstance(_eapi_client, SavedLoginClient)
         or _session_published is _session_input
     ):
         return
@@ -424,35 +469,51 @@ def _publish_eapi_session():
     os.write(3, encoded)
 
 
-def _attach_eapi_session(client):
-    async def recover():
-        from zlibrary.eapi import DiamWallError
+_EAPI_DOMAIN_FAILURES = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    DiamWallError,
+    NonJSONResponseError,
+    RedirectRefusedError,
+)
 
-        # Defence in depth: resolver also honours the pin, never switch it here.
-        if os.environ.get("ZLIBRARY_EAPI_DOMAIN", "").strip():
+
+async def _recover_eapi_domain(client, *, exclude=()):
+    # Resolve only configured untried candidates, never a redirect's Location.
+    if os.environ.get("ZLIBRARY_EAPI_DOMAIN", "").strip():
+        return False
+    failed = set(exclude) | {client.domain}
+    while True:
+        target = await resolve_eapi_domain(exclude=tuple(failed))
+        if not target or target in failed:
             return False
-        target = await resolve_eapi_domain()
-        if target == client.domain:
-            return False
+        failed.add(target)
         replacement = EAPIClient(
             target, remix_userid=client.remix_userid, remix_userkey=client.remix_userkey
         )
         try:
             try:
-                await _validate_eapi_profile(replacement)
+                await _validate_eapi_profile(
+                    replacement, saved=isinstance(client, SavedLoginClient)
+                )
             except (
                 httpx.RequestError,
                 httpx.HTTPStatusError,
                 DiamWallError,
                 NonJSONResponseError,
             ):
-                return False
+                continue
             await client.close()
             client.domain = replacement.domain
             client._recovered_domain = True
             return True
         finally:
             await replacement.close()
+
+
+def _attach_eapi_session(client):
+    async def recover():
+        return await _recover_eapi_domain(client)
 
     client.on_domain_failed = recover
 
@@ -465,8 +526,11 @@ def _safe_diagnostic(value):
     ]
     if _session_input:
         secrets.append(_session_input.get("remix_userkey", ""))
+        secrets.append(_session_input.get("identity", ""))
     if _eapi_client:
         secrets.append(_eapi_client.remix_userkey or "")
+        if isinstance(_eapi_client, SavedLoginClient):
+            secrets.append(_eapi_client.login_record.identity)
 
     def visit(item):
         if isinstance(item, str):
@@ -490,6 +554,271 @@ def _safe_diagnostic(value):
     return visit(value)
 
 
+# Match parseBridgeErrorEnvelope in src/lib/python-bridge.ts. The runner also
+# retains only a bounded stderr tail. Keep the existing JSON bytes when possible.
+_BRIDGE_FAILURE_MAX_BYTES = 2048
+
+
+def _encode_bridge_failure(info):
+    """Compact non-EAPI diagnostics while retaining structured evidence."""
+
+    def fits(value):
+        return len(value.encode("utf-8")) <= _BRIDGE_FAILURE_MAX_BYTES
+
+    def compact(value):
+        return json.dumps(value, separators=(",", ":"))
+
+    encoded = json.dumps(info)
+    if fits(encoded):
+        return encoded
+
+    def http_token(value):
+        detail = value.get("detail")
+        if (
+            value.get("reason") == "http_error"
+            and isinstance(detail, str)
+            and re.fullmatch(r"HTTP [1-5][0-9]{2}", detail)
+        ):
+            return detail
+        return None
+
+    def safe_host(host):
+        # Same bounded hostname/marker vocabulary as auth-diagnostics.ts.
+        from ipaddress import IPv6Address
+
+        if isinstance(host, str) and len(host) <= 253:
+            if re.fullmatch(r"[A-Za-z0-9.-]+|<missing>|<invalid>", host):
+                return host
+            if re.fullmatch(r"[0-9A-Fa-f:.]+", host) and ":" in host:
+                try:
+                    IPv6Address(host)
+                    return host
+                except ValueError:
+                    pass
+        return "<invalid>"
+
+    def without_prose(value):
+        if not isinstance(value, dict):
+            return {}
+        result = {
+            key: val for key, val in value.items() if key not in ("detail", "message")
+        }
+        token = http_token(value)
+        if token is not None:
+            result["detail"] = token
+        if "host" in result:
+            result["host"] = safe_host(result["host"])
+        return result
+
+    def transient(failure):
+        # Keep in step with transientDetail in src/lib/retry-manager.ts; the
+        # cross-language classifier test checks both sole and mixed witnesses.
+        reason = failure.get("reason")
+        if reason == "http_error":
+            status = failure.get("status_code")
+            token = http_token(failure)
+            if status is None and token is not None:
+                status = int(token[5:])
+            return type(status) in (int, float) and (
+                status in (408, 429) or (500 <= status <= 599 and status % 1 == 0)
+            )
+        return reason in (
+            "dns_failure",
+            "dns_timeout",
+            "connect_timeout",
+            "connect_refused",
+            "connect_error",
+            "read_timeout",
+            "search_timeout",
+            "integrity_mismatch",
+            "partial_transfer",
+        )
+
+    # The parser requires a string error. Replace, rather than slice, the
+    # already-redacted diagnostic values so no redaction marker can be split.
+    info = {**info, "error": "Bridge failure (diagnostic text omitted)"}
+    details = info.get("details")
+    failures = []
+    required = set()
+    if isinstance(details, dict):
+        details = without_prose(details)
+        info["details"] = details
+        if isinstance(details.get("failures"), list):
+            failures = [without_prose(failure) for failure in details["failures"]]
+            details["failures"] = failures
+
+    encoded = compact(info)
+    if fits(encoded):
+        return encoded
+
+    if failures:
+        # tool-errors.ts prefers the first integrity verdict, otherwise the
+        # last child. retry-manager.ts needs at least one transient witness.
+        # python-bridge.ts also exports all-child permanent/configuration
+        # predicates; retain a counterexample whenever either is false.
+        required = {len(failures) - 1}
+
+        def reserve(predicate):
+            if any(predicate(failures[index]) for index in required):
+                return
+            for index, failure in enumerate(failures):
+                if predicate(failure):
+                    required.add(index)
+                    return
+
+        for index, failure in enumerate(failures):
+            if failure.get("reason") == "integrity_mismatch":
+                required.add(index)
+                break
+
+        def non_permanent(failure):
+            return failure.get("reason") not in (
+                "configuration_error",
+                "quota_exhausted",
+            )
+
+        def non_configuration(failure):
+            return failure.get("reason") != "configuration_error"
+
+        reserve(transient)
+        reserve(non_permanent)
+        reserve(non_configuration)
+
+        def select(indices):
+            details["failures"] = [failures[index] for index in sorted(indices)]
+            details["omitted_failures"] = len(failures) - len(indices)
+            return compact(info)
+
+        selected = required.copy()
+        encoded = select(selected)
+        if fits(encoded):
+            for index in range(len(failures)):
+                if index in selected:
+                    continue
+                candidate = selected | {index}
+                candidate_encoded = select(candidate)
+                if fits(candidate_encoded):
+                    selected = candidate
+                    encoded = candidate_encoded
+            if fits(encoded):
+                return encoded
+
+    # Last resort: drop attribution hosts, operation labels, other auxiliary
+    # fields and optional attempts, keeping only bounded classifier evidence.
+    # The real SourceError schema has flat children with closed reason/provider
+    # codes. Even an abnormally large structured value must not break the bound.
+    def classification_fields(value):
+        result = {}
+        reason = value.get("reason")
+        if isinstance(reason, str):
+            # Keep the presence of a string reason: it overrides child
+            # quantification in python-bridge.ts even if unrecognized.
+            result["reason"] = (
+                reason if re.fullmatch(r"[a-z_]{1,64}", reason) else "unknown"
+            )
+        if value.get("provider") in (
+            "libgen",
+            "annas",
+            "annas_archive",
+            "auto",
+            "zlibrary",
+        ):
+            result["provider"] = value["provider"]
+        for key in ("request_issued", "destination_occupied"):
+            if type(value.get(key)) is bool:
+                result[key] = value[key]
+        if value.get("variable") in (
+            "PYTHON_BRIDGE_TIMEOUT",
+            "PYTHON_BRIDGE_LONG_TIMEOUT",
+        ):
+            result["variable"] = value["variable"]
+        token = http_token(value)
+        if token is not None:
+            result["detail"] = token
+        status = value.get("status_code")
+        if status is not None:
+            # An invalid non-null status overrides the token on the Node side.
+            result["status_code"] = (
+                status
+                if type(status) in (int, float)
+                and 100 <= status <= 599
+                and status % 1 == 0
+                else False
+            )
+        return result
+
+    minimal = {"error": info["error"], "type": info.get("type", "BridgeError")}
+    if isinstance(details, dict):
+        minimal["details"] = classification_fields(details)
+        if isinstance(details.get("failures"), list):
+            minimal["details"]["failures"] = [
+                classification_fields(failures[index]) for index in sorted(required)
+            ]
+            minimal["details"]["omitted_failures"] = len(failures) - len(required)
+    if type(info.get("status_code")) is int and 100 <= info["status_code"] <= 599:
+        minimal["status_code"] = info["status_code"]
+    if "redirect_host" in info:
+        minimal["redirect_host"] = safe_host(info["redirect_host"])
+    encoded = compact(minimal)
+    if fits(encoded):
+        return encoded
+    # Only an unbounded exception type can remain large after projection.
+    # Replace the type whole as a final guard, then drop auxiliary details if
+    # needed rather than ever emit a line the parser would reject.
+    minimal["type"] = "BridgeError"
+    encoded = compact(minimal)
+    if fits(encoded):
+        return encoded
+    encoded = compact({"error": info["error"], "type": "BridgeError"})
+    assert fits(encoded)
+    return encoded
+
+
+def _safe_eapi_details(detail):
+    """Retain closed control/source evidence, never hostnames or provider prose."""
+    from lib.sources.errors import REASON_TEXT
+
+    reasons = set(REASON_TEXT) | {
+        "auth_rejected",
+        "outcome_unknown",
+        "output_refused",
+        "invalid_argument",
+        "breaker_open",
+        "internal",
+    }
+
+    def project(value):
+        result = {}
+        if value.get("reason") in reasons:
+            result["reason"] = value["reason"]
+        for key in ("request_issued", "destination_occupied"):
+            if type(value.get(key)) is bool:
+                result[key] = value[key]
+        if value.get("reason") == "http_error" and re.fullmatch(
+            r"HTTP [1-5][0-9]{2}", str(value.get("detail", ""))
+        ):
+            result["detail"] = value["detail"]
+        return result
+
+    result = project(detail)
+    if isinstance(detail.get("failures"), list):
+        result["failures"] = []
+        for failure in detail["failures"]:
+            if not isinstance(failure, dict):
+                continue
+            projected = project(failure)
+            if failure.get("provider") in (
+                "libgen",
+                "annas",
+                "annas_archive",
+                "auto",
+                "zlibrary",
+            ):
+                projected["provider"] = failure["provider"]
+            result["failures"].append(projected)
+    return result
+
+
 async def _login_eapi_client(email: str, password: str) -> EAPIClient:
     """Perform the existing login/domain discovery without logging auth data."""
     # ISSUE-API-002: the old single default (z-library.sk) is fronted by the
@@ -499,28 +828,39 @@ async def _login_eapi_client(email: str, password: str) -> EAPIClient:
     # rate-limited) and logs in on the first healthy candidate.
     domain_pinned = bool(os.environ.get("ZLIBRARY_EAPI_DOMAIN", "").strip())
     initial_domain = await resolve_eapi_domain()
-
-    client = EAPIClient(initial_domain)
-    try:
-        login_result = await client.login(email, password)
-        if (
-            not isinstance(login_result, dict)
-            or login_result.get("success") != 1
-            or not client.remix_userid
-            or not client.remix_userkey
-        ):
-            raise EAPIAuthenticationError(
-                "EAPI login failed",
-                status_code=200,
-                token=sanitized_auth_token(
-                    login_result.get("error")
-                    if isinstance(login_result, dict)
-                    else None
-                ),
-            )
-    except BaseException:
-        await client.close()
-        raise
+    failed = set()
+    while True:
+        client = EAPIClient(initial_domain)
+        try:
+            login_result = await client.login(email, password)
+            if (
+                not isinstance(login_result, dict)
+                or login_result.get("success") != 1
+                or not client.remix_userid
+                or not client.remix_userkey
+            ):
+                raise EAPIAuthenticationError(
+                    "EAPI login failed",
+                    status_code=200,
+                    token=sanitized_auth_token(
+                        login_result.get("error")
+                        if isinstance(login_result, dict)
+                        else None
+                    ),
+                )
+            break
+        except _EAPI_DOMAIN_FAILURES:
+            await client.close()
+            if domain_pinned:
+                raise
+            failed.add(initial_domain)
+            target = await resolve_eapi_domain(exclude=tuple(failed))
+            if not target or target in failed:
+                raise
+            initial_domain = target
+        except BaseException:
+            await client.close()
+            raise
 
     logger.info("EAPI client authenticated")
 
@@ -530,11 +870,22 @@ async def _login_eapi_client(email: str, password: str) -> EAPIClient:
     # walled domains first, and switching blindly would kill a working client.
     if not domain_pinned:
         try:
-            domains_result = await client.get_domains()
+            failed = set()
+            while True:
+                try:
+                    domains_result = await client.get_domains()
+                    break
+                except _EAPI_DOMAIN_FAILURES:
+                    failed.add(client.domain)
+                    if not await _recover_eapi_domain(client, exclude=failed):
+                        logger.warning(
+                            "Domain discovery failed, keeping current domain"
+                        )
+                        return client
             domains = domains_result.get("domains", [])
-            target = await select_advertised_domain(domains, initial_domain)
-            if target and target != initial_domain:
-                logger.info(f"Switching EAPI domain: {initial_domain} -> {target}")
+            target = await select_advertised_domain(domains, client.domain)
+            if target and target != client.domain:
+                logger.info(f"Switching EAPI domain: {client.domain} -> {target}")
                 # Create new client on discovered domain with existing credentials
                 new_client = EAPIClient(
                     target,
@@ -546,7 +897,7 @@ async def _login_eapi_client(email: str, password: str) -> EAPIClient:
             elif not target and domains:
                 logger.warning(
                     "No advertised EAPI domain passed the health probe; "
-                    f"keeping working domain {initial_domain}"
+                    f"keeping working domain {client.domain}"
                 )
         except Exception:
             logger.warning("Domain discovery failed, using initial domain")
@@ -557,13 +908,13 @@ async def _login_eapi_client(email: str, password: str) -> EAPIClient:
 def _classify_health_error(error: Exception) -> str:
     """Classify a health check error into a specific error code.
 
-    Checks the exception message for anti-bot wall indicators first
-    (DiamWall, then Cloudflare), then falls back to exception type checking
-    for network errors. Uses only built-in Python exception types (no httpx
-    imports) — DiamWallError raised by the EAPI client is matched by its
-    message, which always names the wall.
+    Refusal is recognized by type before any hostname/message wall words.
+    Legacy DiamWall and Cloudflare diagnoses still use their message markers;
+    built-in connection/timeout errors retain the existing network diagnosis.
     """
     msg = str(error).lower()
+    if isinstance(error, RedirectRefusedError):
+        return "redirect_refused"
     if "diamwall" in msg:
         return "diamwall_blocked"
     cloudflare_patterns = ["checking your browser", "cloudflare", "cf-", "challenge"]
@@ -592,6 +943,7 @@ async def eapi_health_check() -> dict:
           working domain, or unset it to use the built-in fallback list)
         - cloudflare_blocked: Cloudflare challenge detected in response
         - network_error: Connection or timeout failure
+        - redirect_refused: Credential-bearing request refused a redirect
         - malformed_response: Non-JSON or unexpected response format
         - unknown_error: Unclassified failure
     """
@@ -634,6 +986,17 @@ async def eapi_health_check() -> dict:
             "error_code": _classify_health_error(e),
             "diagnostics": diagnostics,
         }
+
+
+def _reject_failed_book_response(response: dict):
+    """Reject explicit business failures before absent books become empty results."""
+    if response.get("success") == 0:
+        # Provider prose is untrusted, including short, regex-clean secret values.
+        raise ProviderResponseError(
+            "zlibrary",
+            detail="Unsuccessful EAPI book response",
+            reason="protocol_error",
+        )
 
 
 async def search(
@@ -697,6 +1060,7 @@ async def search(
         extensions=ext_list,
     )
 
+    _reject_failed_book_response(response)
     books = normalize_eapi_search_response(response)
 
     return {"retrieved_from_url": f"EAPI search: {query}", "books": books}
@@ -915,6 +1279,7 @@ async def get_download_history(count=10, page=1):
     _validate_page(count, page)
     eapi = await get_eapi_client()
     response = await eapi.get_downloaded(limit=count, page=page)
+    _reject_failed_book_response(response)
     books = response.get("books", [])
     return [
         {
@@ -1021,22 +1386,6 @@ def _response_extension(
     return "", ""
 
 
-def _signature_probe(signature: bytes) -> bytes:
-    """Strip a UTF-8 BOM and leading whitespace for content classification."""
-    return signature.removeprefix(b"\xef\xbb\xbf").lstrip()
-
-
-def _looks_like_html(signature: bytes) -> bool:
-    """Recognize common leading HTML shapes independent of response headers."""
-    probe = _signature_probe(signature).lower()
-    return bool(
-        re.match(
-            rb"^(?:<!doctype\s+html|<html(?:\s|>)|<head(?:\s|>)|<body(?:\s|>)|<script(?:\s|>)|<!--)",
-            probe,
-        )
-    )
-
-
 def _signature_extension(signature: bytes) -> tuple[str, str]:
     """Classify supported document bytes without trusting names or MIME.
 
@@ -1107,8 +1456,7 @@ def _artifacts_match(source: Path, destination: Path, expected_md5: str) -> bool
     """Decide whether an existing destination already holds this acquisition."""
     if source.stat().st_size != destination.stat().st_size:
         return False
-    if expected_md5:
-        return _file_md5(destination, check_deadline=True) == expected_md5
+    # Catalogue hashes are identity claims; compare both artifacts before reuse.
     return _file_md5(source, check_deadline=True) == _file_md5(
         destination, check_deadline=True
     )
@@ -1121,8 +1469,8 @@ def _publish_or_reuse(source: Path, destination: Path, expected_md5: str = "") -
     directory resolves to the same deterministic name, and finding our own
     prior artifact there is success, not a collision. A destination that does
     not match is still never replaced. Stage cleanup is attempted on every
-    path; cleanup after a successful final link is best effort so a cleanup
-    failure cannot replace a committed success.
+    path; cleanup after successful publication or adoption is best effort so a
+    cleanup failure cannot replace a committed success.
     """
     from lib.acquisition import _check_deadline, _mark_published
 
@@ -1140,13 +1488,17 @@ def _publish_or_reuse(source: Path, destination: Path, expected_md5: str = "") -
     try:
         if _artifacts_match(source, destination, expected_md5):
             _mark_published()
+            with suppress(OSError):
+                source.unlink(missing_ok=True)
             return True
-        raise FileExistsError(
-            f"Refusing to replace {destination}: the existing file differs from the "
-            f"freshly downloaded artifact staged at {source}"
-        )
-    finally:
+    except BaseException:
         source.unlink(missing_ok=True)
+        raise
+    source.unlink(missing_ok=True)
+    raise FileExistsError(
+        f"Refusing to replace {destination}: the existing file differs from the "
+        f"freshly downloaded artifact staged at {source}"
+    )
 
 
 async def _download_url_to_file(
@@ -1159,6 +1511,8 @@ async def _download_url_to_file(
     host_observer=None,
     progress_observer=None,
     config: Optional[SourceConfig] = None,
+    seconds_left=None,
+    abandon_observer=None,
 ) -> str:
     """Stream a resolved source URL to disk and return the raw path.
 
@@ -1209,6 +1563,9 @@ async def _download_url_to_file(
     written = 0
     bytes_received = 0
     resumes_tried = 0
+    no_progress_attempts = 0
+    furthest = 0
+    credited = 0
     body_complete = False
 
     def progress_detail(detail: str) -> str:
@@ -1225,6 +1582,26 @@ async def _download_url_to_file(
 
     async def stream_to_disk() -> tuple[int, str]:
         nonlocal active_host, written, bytes_received, resumes_tried, body_complete
+        nonlocal no_progress_attempts, furthest, credited
+        loop = asyncio.get_running_loop()
+        started, known_total = loop.time(), None
+
+        def retry_is_infeasible():
+            if seconds_left is None or not known_total or furthest < 65536:
+                return False
+            elapsed = max(loop.time() - started, 0.001)
+            rate, left = furthest / elapsed, seconds_left()
+            if (known_total - written) / rate + 0.25 <= 1.5 * left:
+                return False
+            # The auth logger accepts only closed authentication diagnostics.
+            sys.stderr.write(
+                "Source recovery feasibility guard: "
+                f"rate_bytes_per_second={rate:.1f} seconds_left={left:.3f}\n"
+            )
+            if abandon_observer is not None:
+                abandon_observer()
+            return True
+
         try:
             # Keep the admitted source-specific UA and one client throughout
             # recovery. The caller owns the single deadline around this loop.
@@ -1275,10 +1652,15 @@ async def _download_url_to_file(
                                 attempt_path.write_bytes(b"")
                                 written = 0
                                 body_complete = False
-                                if resumes_tried < config.download_resume_attempts:
+                                no_progress_attempts += 1
+                                if (
+                                    no_progress_attempts
+                                    < config.download_resume_attempts
+                                    and not retry_is_infeasible()
+                                ):
                                     resumes_tried += 1
                                     observe_progress()
-                                    await asyncio.sleep(0)
+                                    await asyncio.sleep(0.25)
                                     continue
                             response.raise_for_status()
                             content_type = response.headers.get("content-type", "")
@@ -1344,16 +1726,22 @@ async def _download_url_to_file(
                                         reason="protocol_error",
                                     )
                                 expected_length = declared_length
+                            if status == 200 or expected_total is not None:
+                                known_total = expected_total or expected_length
                             received = 0
                             try:
                                 with open(
                                     attempt_path, "ab" if written else "wb"
                                 ) as handle:
-                                    async for chunk in response.aiter_bytes(65536):
+                                    # A fixed chunk size hides the last partial
+                                    # chunk if the stream raises before flush.
+                                    # Persist each decoded piece as it arrives.
+                                    async for chunk in response.aiter_bytes(None):
                                         handle.write(chunk)
                                         written += len(chunk)
                                         received += len(chunk)
                                         bytes_received += len(chunk)
+                                        furthest = max(furthest, written)
                                         observe_progress()
                                 if (
                                     expected_length is not None
@@ -1387,7 +1775,7 @@ async def _download_url_to_file(
 
                         # A valid 206 may cover only part of the remainder.
                         # Close it before requesting the next staged offset;
-                        # the normal recovery gate charges each extra request.
+                        # credited progress does not spend the no-progress budget.
                         if status == 206 and expected_total is None:
                             # A fully delivered wildcard slice may already
                             # complete the file. Only its expected digest can
@@ -1418,17 +1806,37 @@ async def _download_url_to_file(
                         httpx.ReadTimeout,
                         httpx.RemoteProtocolError,
                         httpx.DecodingError,
+                        httpx.HTTPStatusError,
                     ) as exc:
-                        if (
+                        retry_status = isinstance(exc, httpx.HTTPStatusError)
+                        if retry_status and (
+                            not offset
+                            or exc.response.status_code not in {500, 502, 503, 504}
+                        ):
+                            raise
+                        if not config.download_resume_attempts or (
                             not bytes_received
                             and not isinstance(exc, httpx.DecodingError)
-                        ) or resumes_tried >= config.download_resume_attempts:
+                        ):
+                            raise
+                        # Credit net high-water gain across attempts, even if
+                        # a restart resets written. A useful block earns a new
+                        # allowance; repeated prefixes cannot earn it twice.
+                        if furthest - credited >= 65536:
+                            credited = furthest
+                            no_progress_attempts = 0
+                        elif resumes_tried:
+                            no_progress_attempts += 1
+                        if (
+                            no_progress_attempts >= config.download_resume_attempts
+                            or retry_is_infeasible()
+                        ):
                             raise
                         resumes_tried += 1
                         observe_progress()
-                        # This cancellation point uses the caller's existing
-                        # timer; there is no new budget per retry or mirror.
-                        await asyncio.sleep(0)
+                        # Release the response before waiting. Do not re-resolve
+                        # a keyed URL or acquire another quota allocation.
+                        await asyncio.sleep(0.25)
                         continue
                     break
 
@@ -1440,8 +1848,10 @@ async def _download_url_to_file(
                 with open(attempt_path, "rb") as handle:
                     while chunk := handle.read(65536):
                         digest.update(chunk)
-                        if len(signature) < 4096:
-                            signature.extend(chunk[: 4096 - len(signature)])
+                        if len(signature) < DOWNLOAD_SIGNATURE_BYTES:
+                            signature.extend(
+                                chunk[: DOWNLOAD_SIGNATURE_BYTES - len(signature)]
+                            )
                         await asyncio.sleep(0)
                 if _looks_like_html(bytes(signature)):
                     raise ProviderResponseError(
@@ -1476,7 +1886,7 @@ async def _download_url_to_file(
         if enforce_timeout:
             written, completed_path = await bounded_await(
                 stream_to_disk(),
-                config.download_timeout,
+                config.download_budget(),
                 provider=provider,
                 host=original_host,
                 operation="download",
@@ -1567,6 +1977,29 @@ def _provenance_hostname(value) -> Optional[str]:
     return host.lower() if host else None
 
 
+def _source_size_bytes(book_details: dict) -> Optional[float]:
+    """Read existing size metadata; absent/malformed sizes retain the base limit."""
+    import math
+
+    for name in ("size_mb", "filesize", "size"):
+        raw = book_details.get(name)
+        if raw is None:
+            continue
+        if isinstance(raw, bool):
+            continue
+        match = re.fullmatch(
+            r"\s*(\d+(?:\.\d+)?)\s*(B|[KMG]i?B)?\s*", str(raw), re.IGNORECASE
+        )
+        if match is None:
+            continue
+        unit = (match[2] or ("MB" if name == "size_mb" else "B")).upper()
+        power = {"B": 0, "KB": 1, "KIB": 1, "MB": 2, "MIB": 2, "GB": 3, "GIB": 3}[unit]
+        size = float(match[1]) * 1024**power
+        if math.isfinite(size) and size > 0:
+            return size
+    return None
+
+
 async def _fetch_from_source(book_details: dict, output_dir: str) -> str:
     """Resolve and fetch a non-Z-Library book. Returns the raw file path."""
     md5 = (book_details.get("md5") or "").strip().lower()
@@ -1603,9 +2036,33 @@ async def _fetch_from_source(book_details: dict, output_dir: str) -> str:
     async def acquire() -> str:
         nonlocal active_host, transfer_progress
 
-        candidate_stream = router.iter_download_candidates(md5, source=selection)
+        abandoned = []
+
+        def remember_abandoned(item, observed_at):
+            abandoned.append((item, observed_at))
+
+        async def candidates():
+            stream = router.iter_download_candidates(md5, source=selection)
+            try:
+                async for item in stream:
+                    yield item, True, None
+            except AllSourcesFailedError as exc:
+                for failure in exc.failures:
+                    record(failure)
+            except SourceError as exc:
+                record(exc)
+            finally:
+                close = getattr(stream, "aclose", None)
+                if close is not None:
+                    await close()
+            # A configured alternative may not resolve or be admitted. Return
+            # once to each abandoned URL without spending another key.
+            for item, observed_at in abandoned:
+                yield item, False, observed_at
+
+        candidate_stream = candidates()
         try:
-            async for result in candidate_stream:
+            async for result, guarded, observed_at in candidate_stream:
                 provider = getattr(result.source, "value", result.source) or selection
                 if provider == "annas_archive":
                     provider = "annas"
@@ -1614,7 +2071,7 @@ async def _fetch_from_source(book_details: dict, output_dir: str) -> str:
                     quota = getattr(result, "quota_info", None)
                     from datetime import datetime, timezone
 
-                    observed_at = (
+                    observed_at = observed_at or (
                         datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
                     )
                     transfer_progress = (0, 0, False)
@@ -1627,6 +2084,12 @@ async def _fetch_from_source(book_details: dict, output_dir: str) -> str:
                         host_observer=lambda host: _set_active_host(host),
                         progress_observer=observe_progress,
                         config=config,
+                        abandon_observer=lambda item=result, stamp=observed_at: (
+                            remember_abandoned(item, stamp)
+                        ),
+                        seconds_left=(lambda: max(0.0, expires - loop.time()))
+                        if guarded and getattr(result, "has_more_candidates", False)
+                        else None,
                     )
                     if not isinstance(downloaded, _DownloadedPath):
                         downloaded = _DownloadedPath(str(downloaded))
@@ -1656,11 +2119,6 @@ async def _fetch_from_source(book_details: dict, output_dir: str) -> str:
                 except SourceError as exc:
                     transfer_progress = (0, 0, False)
                     record(exc)
-        except AllSourcesFailedError as exc:
-            for failure in exc.failures:
-                record(failure)
-        except SourceError as exc:
-            record(exc)
         finally:
             close = getattr(candidate_stream, "aclose", None)
             if close is not None:
@@ -1675,9 +2133,14 @@ async def _fetch_from_source(book_details: dict, output_dir: str) -> str:
     try:
         from lib.acquisition import _remaining_transfer_budget
 
+        budget = _remaining_transfer_budget(
+            config.download_budget(_source_size_bytes(book_details))
+        )
+        loop = asyncio.get_running_loop()
+        expires = loop.time() + budget
         return await bounded_await(
             acquire(),
-            _remaining_transfer_budget(config.download_timeout),
+            budget,
             provider=selection,
             host=active_host,
             operation="download",
@@ -1725,7 +2188,7 @@ def _admit_download_args(arguments: dict) -> None:
 
 async def download_book(
     book_details: dict,
-    output_dir: str,
+    output_dir: str = None,
     *,
     filename=None,
     publication_hook=None,
@@ -1733,6 +2196,11 @@ async def download_book(
 ):
     """Download the original book and return its local file_path."""
     _admit_download_args(legacy_arguments)
+    from lib.acquisition import output_directory, _prepare_directory, _chmod_private
+
+    directory = output_directory(output_dir)
+    _prepare_directory(directory)
+    output_dir = str(directory)
 
     # Route by source. A result from search_multi_source carries md5 + source
     # and has no Z-Library id/hash, so it takes the source path — which also
@@ -1780,7 +2248,6 @@ async def download_book(
             # Raw server names can equal a previously published identity name.
             # Keep EAPI's replacing write in a private per-call namespace until
             # the final no-replace publication checks have run.
-            Path(output_dir).mkdir(parents=True, exist_ok=True)
             eapi_staging = tempfile.TemporaryDirectory(prefix=".eapi-", dir=output_dir)
             receipt_options = {}
             if publication_hook is not None:
@@ -1853,7 +2320,6 @@ async def download_book(
         # Step 3: Rename the downloaded file to the enhanced filename, or adopt
         # an identical artifact a previous acquisition of this book already
         # published under the same deterministic name.
-        Path(output_dir).mkdir(parents=True, exist_ok=True)
         catalog_md5 = str(book_details.get("md5") or "").strip().lower()
         if publication_hook is not None:
             publication_hook(Path(original_download_path_str), final_file_path)
@@ -1868,6 +2334,7 @@ async def download_book(
                 f"discarded redundant download {original_download_path_str}"
             )
         else:
+            _chmod_private(final_file_path, 0o600)
             logger.info(
                 f"Published downloaded file from {original_download_path_str} to {final_file_path_str}"
             )
@@ -1886,6 +2353,13 @@ async def download_book(
                 result["quota_estimate"] = quota_estimate
         return result
 
+    except HTMLDownloadError:
+        raise ProviderResponseError(
+            "zlibrary",
+            eapi_provenance["host"] or "",
+            "Download returned an HTML body",
+            reason="protocol_error",
+        ) from None
     except Exception as e:
         identifier = book_details.get("id") or book_details.get("md5") or "unknown"
         logger.exception(f"Error in download_book for {identifier}")
@@ -1941,7 +2415,7 @@ async def get_book_metadata_complete(book_id: str, book_hash: str = None) -> dic
 
         return metadata
 
-    except EAPIAuthenticationError:
+    except (EAPIAuthenticationError, RedirectRefusedError):
         raise  # Preserve the typed verdict across the metadata wrapper.
     except Exception as e:
         logger.exception(f"Error fetching complete metadata for book {book_id}")
@@ -2035,7 +2509,18 @@ async def get_recent_books(count: int = 10) -> dict:
     """Get recently added books via EAPI."""
     eapi = await get_eapi_client()
     response = await eapi.get_recently()
-    books = response.get("books", [])
+    if (
+        not isinstance(response, dict)
+        or not isinstance(response.get("books"), list)
+        or any(not isinstance(book, dict) for book in response["books"])
+    ):
+        raise ProviderResponseError(
+            "zlibrary",
+            eapi.domain,
+            "Recent-books provider contract error: expected a books list of objects",
+            reason="protocol_error",
+        )
+    books = response["books"]
     return {
         "books": [normalize_eapi_book(b) for b in books[:count]],
     }
@@ -2138,6 +2623,25 @@ def _requires_eapi_client(function_name: str, args_dict: dict) -> bool:
     return True
 
 
+_BRIDGE_FUNCTION_NAMES = frozenset(
+    {
+        "acquire_book",
+        "search",
+        "full_text_search",
+        "get_download_history",
+        "get_download_limits",
+        "download_book",
+        "get_book_metadata_complete",
+        "search_by_term_bridge",
+        "search_by_author_bridge",
+        "search_advanced",
+        "get_recent_books",
+        "eapi_health_check",
+        "search_multi_source",
+    }
+)
+
+
 async def main():
     global _session_published
     _session_published = None
@@ -2158,16 +2662,27 @@ async def main():
         sys.exit(1)
 
     needs_eapi = False
+    local_refusal = True
     try:
         if function_name == "download_book":
             _admit_download_args(args_dict)
+            # Legacy CLI calls authenticate before dispatch. Admit their output
+            # first, just as acquire_book does before its deferred login.
+            from lib.acquisition import output_directory, _prepare_directory
+
+            directory = output_directory(args_dict.get("output_dir"))
+            _prepare_directory(directory)
+            args_dict["output_dir"] = str(directory)
         elif function_name == "process_document":
             raise ValueError("Text processing was removed in 2.0.")
+        if function_name not in _BRIDGE_FUNCTION_NAMES:
+            raise ValueError(f"Unknown function: {function_name}")
         # Decide before dispatch whether this call needs Z-Library
         # authentication at all — see _requires_eapi_client (#106, #129).
         if function_name in {"search", "get_download_history", "search_multi_source"}:
             _validate_page(args_dict.get("count", 10), args_dict.get("page", 1))
         needs_eapi = _requires_eapi_client(function_name, args_dict)
+        local_refusal = False
 
         # Install before authentication and dispatch: httpx/AnyIO resolves
         # again even after source preflight, and its default executor is joined
@@ -2212,6 +2727,13 @@ async def main():
             _publish_eapi_session()
         # Print error as JSON to stderr
         error_info = {"error": str(e), "type": type(e).__name__}
+        if getattr(e, "_eapi_local_refusal", False) is True and getattr(
+            e, "reason", ""
+        ) in {"login_state_changed", "login_metadata_unavailable"}:
+            error_info["details"] = {"reason": e.reason, "request_issued": False}
+        if isinstance(e, RedirectRefusedError):
+            error_info["redirect_host"] = e.target_host
+            error_info["status_code"] = e.status_code
         if isinstance(e, httpx.HTTPStatusError):
             error_info["status_code"] = e.response.status_code
         # Provider failures carry which source failed and why (DNS vs connect
@@ -2219,7 +2741,15 @@ async def main():
         # MCP caller can act on it instead of pattern-matching prose.
         from lib.acquisition import AcquisitionError
 
-        if isinstance(e, (SourceError, AllSourcesFailedError, AcquisitionError)):
+        if isinstance(
+            e,
+            (
+                SourceError,
+                AllSourcesFailedError,
+                AcquisitionError,
+                SourceConfigurationError,
+            ),
+        ):
             error_info["details"] = e.to_dict()
             operation = (
                 "download"
@@ -2232,7 +2762,14 @@ async def main():
         error_info = _safe_diagnostic(error_info)
         diagnostics = None
         if not (
-            getattr(e, "_eapi_local_refusal", False) is True
+            local_refusal
+            or isinstance(e, SourceConfigurationError)
+            or getattr(e, "_eapi_local_refusal", False) is True
+            or getattr(e, "reason", None) == "walk_budget_exhausted"
+            or any(
+                getattr(failure, "reason", None) == "walk_budget_exhausted"
+                for failure in getattr(e, "failures", ())
+            )
             or (
                 isinstance(e, AcquisitionError)
                 and e.issued is False
@@ -2244,11 +2781,6 @@ async def main():
                     "breaker_open",
                     "walk_budget_exhausted",
                 )
-            )
-            or (
-                function_name == "acquire_book"
-                and isinstance(e, AcquisitionError)
-                and e.reason == "walk_budget_exhausted"
             )
         ) and (
             needs_eapi
@@ -2263,35 +2795,22 @@ async def main():
                 ),
             )
             error_info["error"] = f"EAPI request failed ({diagnostics['failure_kind']})"
+            if isinstance(e, RedirectRefusedError):
+                error_info["error"] = _safe_diagnostic(str(e))
+            if (
+                function_name == "get_recent_books"
+                and isinstance(e, ProviderResponseError)
+                and e.reason == "protocol_error"
+            ):
+                # Fixed local text; never expose the provider's payload/prose.
+                error_info["error"] = (
+                    "Recent-books provider contract error: expected a books list of objects"
+                )
             error_info["diagnostics"] = diagnostics
             error_info["type"] = failure_type(e)
             # Acquisition wrappers carry useful issuance/reason evidence, not prose.
             if "details" in error_info:
-                detail = error_info["details"]
-                error_info["details"] = {
-                    k: detail[k]
-                    for k in ("reason", "request_issued", "destination_occupied")
-                    if k in detail
-                    and (
-                        type(detail[k]) is bool
-                        or detail[k]
-                        in (
-                            "auth_rejected",
-                            "outcome_unknown",
-                            "http_error",
-                            "read_timeout",
-                            "partial_transfer",
-                            "walk_budget_exhausted",
-                            "connect_timeout",
-                            "configuration_error",
-                            "output_refused",
-                            "invalid_argument",
-                            "breaker_open",
-                            "integrity_mismatch",
-                            "internal",
-                        )
-                    )
-                }
+                error_info["details"] = _safe_eapi_details(error_info["details"])
             logger.warning("", extra={"auth_diagnostics": diagnostics})
         if (
             diagnostics is not None
@@ -2321,6 +2840,9 @@ async def main():
                 "login_failed": failure,
                 "diagnostics": diagnostics,
             }
+            if isinstance(e, RedirectRefusedError):
+                error_info["error"] = _safe_diagnostic(str(e))
+                error_info["redirect_host"] = _safe_diagnostic(e.target_host)
             print(encode_failure(error_info, mcp=True))
         elif isinstance(e, EAPIAuthenticationError) and _session_input is not None:
             # The parent alone refreshes, with generation CAS and a login cooldown.
@@ -2328,7 +2850,9 @@ async def main():
             print(encode_failure(error_info, mcp=True))
         else:
             print(
-                encode_failure(error_info) if diagnostics else json.dumps(error_info),
+                encode_failure(error_info)
+                if diagnostics
+                else _encode_bridge_failure(error_info),
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -2364,12 +2888,10 @@ async def _dispatch_bridge_function(function_name: str, args_dict: dict):
         async def authenticated_transfer(book, directory, **kwargs):
             source = str(book.get("source") or "zlibrary").lower()
             if source not in SOURCE_ALIASES:
-                if not os.environ.get("ZLIBRARY_EMAIL") or not os.environ.get(
-                    "ZLIBRARY_PASSWORD"
-                ):
+                if resolve_login().origin == "none":
                     raise AcquisitionError(
                         "configuration_error",
-                        "Configure ZLIBRARY_EMAIL and ZLIBRARY_PASSWORD",
+                        "Run zlibrary login or configure ZLIBRARY_EMAIL and ZLIBRARY_PASSWORD",
                     )
                 try:
                     await initialize_eapi_client()

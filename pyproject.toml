@@ -55,7 +55,7 @@ dev = [
     "ruff>=0.14.14",
     "jsonschema>=4.26.0",
     "pytest-cov>=7.0.0",
-    "pip-audit>=2.7.0",
+    "pip-audit>=2.7.0; python_version >= '3.11'",  # Fixed filelock requires Python 3.11+
     "pip>=26.2.1",  # PYSEC-2026-196, PYSEC-2026-2875, PYSEC-2026-2876, PYSEC-2026-3721 (pulled in by pip-audit)
     "tomli>=2.0.0; python_version < '3.11'",  # tomllib is stdlib only from 3.11
 ]
@@ -101,29 +101,42 @@ required-version = ">=0.4.27"
 constraint-dependencies = [
     "aiohttp>=3.14.4",       # PYSEC-2026-2094..2113 (22 advisories); CVE-2026-111063/111064, GHSA-2g87-pp6c-29x5
     "anyio>=4.14.2",         # PYSEC-2026-4024, PYSEC-2026-4025
-    "brotli>=1.2.0",         # CVE-2025-6176
+    "brotli>=1.2.1",         # CVE-2025-6176; PYSEC-2026-4322, GHSA-9v8h-qqgm-4m35
     "click>=8.3.3",          # PYSEC-2026-2132
     "cryptography>=50.0.0",  # PYSEC-2026-36, GHSA-537c-gmf6-5ccf, PYSEC-2026-3552
+    "filelock>=4.3.0; python_version >= '3.11'",       # CVE-2026-112907/112913/112940, CVE-2026-144333..144405
     "idna>=3.15",            # PYSEC-2026-215
     "lxml>=6.1.0",           # PYSEC-2026 lxml advisories
-    "msgpack>=1.2.1",        # PYSEC-2026 msgpack advisory
+    "msgpack>=1.2.3",        # CVE-2026-114613 / GHSA-j586-36cw-2gc2
     "multidict>=6.9.1",      # CVE-2026-104874
     "pygments>=2.20.0",      # PYSEC-2026-2987, CVE-2026-4539 (transitive via pytest/rich)
     "python-dotenv>=1.2.2",  # PYSEC-2026-2270
     "requests>=2.33.0",      # CVE-2026-25645
-    "soupsieve>=2.8.4",      # PYSEC-2026-3071, PYSEC-2026-3072
-    "ujson>=5.13.0",         # PYSEC-2026-2293, PYSEC-2026-2294
+    "soupsieve>=4.0.0; python_full_version >= '3.11.5'",  # CVE-2026-126190..126193 (fixed releases need Python 3.11.5+)
+    "soupsieve>=2.10.0; python_full_version < '3.11.5'",  # PYSEC-2026-3071, PYSEC-2026-3072, CVE-2026-126192 (no later fix for these Pythons)
+    "ujson>=6.0.0",          # PYSEC-2026-2293, PYSEC-2026-2294, CVE-2026-145573
     "urllib3>=2.8.0",        # PYSEC-2026-141, PYSEC-2026-142, PYSEC-2026-4175..4177
 ]
 
 # Ruff configuration
 [tool.ruff.lint]
+# Keep the pre-0.16 rule set explicit: newer Ruff defaults enable a broad
+# lint migration that is separate from upgrading the dependency.
+select = ["E4", "E7", "E9", "F"]
 # E402: Module-level import not at top of file
 # Required because lib/ and __tests__/ scripts manipulate sys.path before imports
 ignore = ["E402"]
 
 # E741: Ambiguous variable names (single-letter vars in comprehensions)
 extend-ignore = ["E741"]
+
+# Existing vendored import debt: public re-exports, unused legacy imports,
+# and repeated imports of the same typing objects. Retain all other checks.
+[tool.ruff.lint.per-file-ignores]
+"zlibrary/src/test.py" = ["F401"]
+"zlibrary/src/zlibrary/__init__.py" = ["F401"]
+"zlibrary/src/zlibrary/abs.py" = ["F401", "F811"]
+"zlibrary/src/zlibrary/profile.py" = ["F401"]
 
 # UV configuration options
 [tool.uv.pip]

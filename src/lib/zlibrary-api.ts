@@ -1,3 +1,7 @@
+import { readLoginMetadata } from './login.js';
+import type { LoginMetadata } from './login.js';
+import { annasMemberWorker } from './annas-member-worker.js';
+import { normalizeLanguages } from './filter-languages.js';
 import type { SessionInput } from './eapi-session.js';
 import type { Options as PythonShellOptions } from 'python-shell';
 import { randomUUID } from 'node:crypto';
@@ -75,6 +79,30 @@ const dependencyBreakers = Object.fromEntries(
   ]),
 );
 
+/** Local source health/admission only: never probes a provider or changes a generation. */
+export function getSearchState(
+  env: Record<string, string | undefined> = process.env,
+  login?: Pick<LoginMetadata, 'origin' | 'identity'>,
+) {
+  const environmentSession = login === undefined || login.origin === 'environment';
+  const identity = login?.identity ?? env.ZLIBRARY_EMAIL ?? '';
+  return Object.fromEntries(
+    ['libgen', 'zlibrary', 'annas'].map((source) => [
+      source,
+      {
+        ...dependencyBreakers[source === 'zlibrary' ? 'eapi' : source]!.snapshot(),
+        refusal:
+          (source === 'zlibrary' && environmentSession
+            ? eapiSessions.refusal(identity)
+            : undefined) ?? dependencyBreakers[source === 'zlibrary' ? 'eapi' : source]!.refusal(),
+        ...(source === 'zlibrary' && environmentSession
+          ? eapiSessions.admission(identity)
+          : { admission: 'open' as const }),
+      },
+    ]),
+  );
+}
+
 /**
  * Breaker scope for a call that does not use EAPI: the source it selects.
  *
@@ -130,10 +158,11 @@ function defaultTimeoutFor(functionName: string): number | undefined {
 export interface CallOptions {
   /**
    * Wall-clock budget in ms. Defaults to PYTHON_BRIDGE_TIMEOUT, or
-   * PYTHON_BRIDGE_LONG_TIMEOUT for download calls.
+   * PYTHON_BRIDGE_LONG_TIMEOUT for download calls. On shared retained refills,
+   * this bounds only this subscriber's wait, without shortening a peer's work.
    */
   timeoutMs?: number;
-  /** Abort signal from the MCP request, so a cancelled call kills the child. */
+  /** MCP cancellation; a shared refill withdraws only this subscriber. */
   signal?: AbortSignal;
 }
 
@@ -152,9 +181,56 @@ async function callPythonFunction(
   args: Record<string, any> = {},
   callOptions: CallOptions = {},
 ): Promise<any> {
+  // All public and legacy search facades share this transmission boundary.
+  if (Array.isArray(args.languages))
+    args = { ...args, languages: normalizeLanguages(args.languages).values };
   const configuredEnv = { ...process.env };
-  const identity = configuredEnv.ZLIBRARY_EMAIL || '';
-  const memory = getSessionMode() === 'memory';
+  const accountCall =
+    needsEapi(functionName, args) ||
+    (functionName === 'acquire_book' &&
+      !['libgen', 'annas', 'annas_archive'].includes(
+        String(args.book_details?.source || '').toLowerCase(),
+      ));
+  let login: LoginMetadata | undefined;
+  let metadataRefused = false;
+  if (accountCall) {
+    const started = Date.now();
+    const budget =
+      callOptions.timeoutMs ?? defaultTimeoutFor(functionName) ?? ORDINARY_BRIDGE_TIMEOUT_MS;
+    try {
+      login = await readLoginMetadata(configuredEnv, {
+        signal: callOptions.signal,
+        timeoutMs: budget,
+      });
+    } catch {
+      if (callOptions.signal?.aborted)
+        throw new BridgeTimeoutError('EAPI call aborted', { reason: 'aborted' });
+      // A receipt can succeed without authentication; Python checks configuration
+      // only after local reuse has been admitted.
+      if (functionName !== 'acquire_book')
+        throw new PythonBridgeError(
+          'Login store refused; check setup and private permissions.',
+          { reason: 'login_metadata_unavailable', details: { request_issued: false } },
+          false,
+        );
+      metadataRefused = true;
+    }
+    const remaining = budget - (Date.now() - started);
+    if (remaining <= 0)
+      throw new BridgeTimeoutError('EAPI call deadline exceeded', { reason: 'timeout' });
+    if (callOptions.timeoutMs !== undefined) callOptions = { ...callOptions, timeoutMs: remaining };
+  }
+  const identity = login?.identity || '';
+  delete configuredEnv.ZLIBRARY_LOGIN_EXPECTED_ORIGIN;
+  delete configuredEnv.ZLIBRARY_LOGIN_EXPECTED_IDENTITY;
+  delete configuredEnv.ZLIBRARY_LOGIN_METADATA_REFUSED;
+  if (metadataRefused) configuredEnv.ZLIBRARY_LOGIN_METADATA_REFUSED = '1';
+  if (login?.notice) logger.warn(login.notice);
+  if (login?.origin === 'saved') {
+    configuredEnv.ZLIBRARY_LOGIN_EXPECTED_ORIGIN = 'saved';
+    configuredEnv.ZLIBRARY_LOGIN_EXPECTED_IDENTITY = identity;
+  }
+  const memory = getSessionMode() === 'memory' && login?.origin !== 'saved' && !metadataRefused;
   const reuse = needsEapi(functionName, args) && memory;
   const acquisitionUsesEapi =
     functionName === 'acquire_book' &&
@@ -216,6 +292,16 @@ async function callPythonFunction(
     withRetry(
       async (attempt) => {
         const execute = async () => {
+          if (
+            functionName === 'search_multi_source' &&
+            args.source === 'annas' &&
+            configuredEnv.ANNAS_SECRET_KEY
+          ) {
+            return annasMemberWorker.search(args, {
+              signal,
+              timeoutMs: callOptions.timeoutMs ?? ORDINARY_BRIDGE_TIMEOUT_MS,
+            });
+          }
           const lazy = lazyAcquisition && !transport;
           let activeTransport = transport;
           const lifetime = new AbortController();
@@ -410,6 +496,7 @@ async function callPythonFunction(
                   reason: 'login_failed',
                   loginStatus: failure.status_code,
                   pythonErrorType: resultData.type,
+                  redirectHost: resultData.redirect_host,
                   loginToken: failure.token,
                   diagnostics: readAuthDiagnostics(resultData.diagnostics),
                 },
@@ -441,6 +528,7 @@ async function callPythonFunction(
                   details: resultData.details,
                   pythonErrorType: resultData.type,
                   httpStatus: resultData.status_code,
+                  redirectHost: resultData.redirect_host,
                   diagnostics: readAuthDiagnostics(resultData.diagnostics),
                 },
                 isBridgeDetailRetryable(resultData.details),
@@ -526,6 +614,7 @@ async function callPythonFunction(
               adoptUpdate();
             // Never log or retain subprocess environments or internal bearer output.
             sanitizeSessionError(err, [
+              identity,
               configuredEnv.ZLIBRARY_EMAIL || '',
               configuredEnv.ZLIBRARY_PASSWORD || '',
               activeTransport?.remix_userkey || '',
@@ -576,6 +665,7 @@ async function callPythonFunction(
                     },
                     pythonErrorType: bridgeError.type,
                     httpStatus: bridgeError.status_code,
+                    redirectHost: bridgeError.redirect_host,
                     diagnostics: readAuthDiagnostics(bridgeError.diagnostics),
                     stderr: err.stderr,
                     originalError: err,
@@ -851,7 +941,7 @@ export async function downloadBookToFile(
   options: CallOptions = {},
 ): Promise<DownloadBookResult> {
   admitDownloadArgs(args as unknown as Record<string, unknown>);
-  const { bookDetails, outputDir = './downloads' } = args;
+  const { bookDetails, outputDir } = args;
   try {
     // Call the Python function, passing the bookDetails object
     const result = await callPythonFunction(

@@ -1,6 +1,6 @@
 # ADR-011: Promote Z-Library to a Source Adapter
 
-**Status:** Accepted; compatibility-façade interval superseded by [ADR-012](ADR-012-Acquisition-Tool-Interface.md) for the 2.0 tool interface.
+**Status:** Accepted; compatibility-façade interval superseded by [ADR-012](ADR-012-Acquisition-Tool-Interface.md) for the 2.0 tool interface; public search routing amended by the merged-search amendment under Decision 4.
 
 **Date:** 2026-08-12
 
@@ -118,8 +118,11 @@ The design must satisfy these constraints together:
 - **Per-user credentials and quotas.** The adapter reads the current user's
   Z-Library credentials and quota. The router never pools accounts or hides a
   per-user limit behind another source.
-- **No privileged source.** Registration does not imply preference. The
-  router does not rank, score, or deduplicate sources or results.
+- **No privileged source.** Registration does not imply preference. `SourceRouter`
+  does not rank, score, or deduplicate sources or results. The tool layer above
+  it merges search answers as the merged-search amendment under Decision 4
+  describes; neither layer orders results by source, and only an operator's
+  written list can prefer one route over another.
 - **Search-result-first acquisition.** The caller passes back the result it
   selected. A source-specific identifier inside that result is not a new
   direct-ID tool.
@@ -190,9 +193,13 @@ class SourceAdapter(ABC):
 
 `acquire` receives the full selected search result and writes the upstream
 bytes to disk. `RawAcquisitionResult` contains the raw file path and nested
-transfer provenance. The existing shared rename and optional RAG-processing
-pipeline remains outside adapters, after raw acquisition, so every source
-produces the same final file bundle.
+transfer provenance. Shared rename, validation, and acquisition receipt
+finalization remain outside adapters, after raw acquisition. The optional
+RAG-processing pipeline and final processing bundle described by the original
+decision were removed for [acquisition-only 2.0](../text-processing-migration.md).
+Check current reply and receipt compatibility against
+[the tool interface migration](../interface-migration.md) and
+[the receipt contract](../receipt-format.md).
 
 Each acquisition attempt writes to an attempt-specific temporary path beneath
 `output_dir`. On failure or cancellation, the adapter removes that temporary
@@ -273,8 +280,10 @@ source-scoped reference; it must not pass a Z-Library `{id, hash}` reference to
 LibGen or invent an alternate lookup. A quota or acquisition failure is
 returned with the selected source's provenance. The caller may then select a
 result from another source. Cross-source availability hints remain hints under
-#96 and do not authorize automatic acquisition fallback; source-to-source
-deduplication or matching remains #52.
+#96 and do not authorize automatic acquisition fallback. Equal-MD5 grouping in
+search replies does not change this: each copy keeps its own source-bound
+reference, and a failed transfer is never retried on another copy. Matching
+beyond equal MD5 remains #52.
 
 `get_book_metadata` should likewise migrate from raw `bookId`/`bookHash`
 parameters to the selected `bookDetails` result. The old parameters **must
@@ -344,14 +353,18 @@ Routing rules are:
 2. Fallback for search and other reference-free operations requires an ordered
    source list supplied by the caller or operator configuration. The router
    attempts that order exactly. Acquisition remains source-bound as specified
-   above.
+   above. The public `search` tool no longer walks an order; see the
+   merged-search amendment below.
 3. The legacy `source="auto"` input is a compatibility alias for configured
    order. Adapter registration order is never used as the fallback order, and
    registering Z-Library does not silently put it first.
 4. The router does not merge, score, deduplicate, or reorder successful
-   results. Cross-source deduplication remains #52.
+   results. The tool layer does, under the merged-search amendment below.
+   Matching beyond equal MD5 remains #52.
 5. Responses follow #96: `requested`, `served_by`, `fell_back`, and symmetric
    per-source route constraints are reported. `sources_used` is deprecated.
+   Public `search` replies report per-source lines instead of `requested`,
+   `served_by` and `fell_back`; see the merged-search amendment below.
 6. Transfer results carry nested `provenance` with source, route, mirror, and
    host when each value is applicable. Provenance describes the transfer, not
    document content.
@@ -359,6 +372,31 @@ Routing rules are:
 Legacy Z-Library-named tool behaviour may supply an explicit Z-Library source
 at its compatibility façade. That is a property of the legacy tool contract,
 not a default inside the generic router.
+
+**Merged-search amendment (Refs #377, 2026-11-06):** the public `search` tool
+asks every source in a resolved set at once, in separate bridge calls, and
+merges their answers in the Node tool layer. `SourceRouter` keeps rules 1 to 4
+for its own operations; no public tool sends `auto`.
+
+- **Source set.** `sources` is a set. Omitted, it is the default set reported by
+  `get_limits`. Registration alone still confers no preference.
+- **Grouping.** Equal lowercase 32-hex MD5 forms one row. That is a catalogue
+  claim of the same file, not a check of bytes. No other field groups; title,
+  author and size only produce labelled likely relations.
+- **Ordering.** Rows sort by fit to the request, then best source rank, then a
+  stable hash. Source identity, arrival time and repetition across sources do
+  not affect order.
+- **Acquisition stays source-bound.** A row's `ref` names one copy on one source.
+  The server recommends a copy; it never switches copies.
+- **Accounting.** Every registered source has a line in every reply. Empty still
+  means answered, and a mixed empty and failed search with no rows is still
+  `partial_failure`. Late and refused sources are accounted for too.
+- **Configuration.** `BOOK_SOURCE_ORDER`, designed below, was not built. The
+  public setting `BOOK_SOURCE_DEFAULT_ORDER` selects the default set and breaks
+  ties between routes to one file. It orders neither the asking nor the rows.
+
+Rejected alternative D stands: there is no fixed source order. The one-shot
+process boundary and the following routing history remain unchanged.
 
 `source="auto"` has an explicit migration path. A new optional
 `BOOK_SOURCE_ORDER` names the providers to attempt, in order, and is the only
@@ -402,19 +440,22 @@ for the owning ordinary/long timers and strict margins.
 
 **Whole-acquisition amendment (#280, 2026-10-20):** the deferral in the preceding
 PR153 scope correction is superseded by the acquisition deadline shipped in
-this change. One outer `WalkDeadline`, derived from the Node long bridge timer
-minus `min(30s, owning timer / 8)` and a 1ms margin, spans destination lease
-waiting, receipt verification, transfer and finalization. Provider-chain
+this change. One outer `WalkDeadline`, derived from the Node effective call timer
+(normally the long bridge timer) minus `min(30s, owning timer / 8)` and a 1ms
+margin, spans destination lease waiting, receipt verification, transfer and
+finalization. Provider-chain
 timeouts remain inner bounds. Transfer reserves
 `min(135s, initial acquisition budget / 8)` for finalization rather than spending
-the entire remaining outer budget.
+the entire remaining outer budget. The outer transfer watchdog spends at most
+`min(100ms, reserve / 8)` of that reserve on cancellation cleanup, allowing the
+inner source chain to retain mirror attribution.
 
 The commit point is final publication, or adoption of an existing destination
 after verifying identical bytes; private staging is not publication. Reuse
 comparison hashing is still pre-commit and checks the outer deadline. After
 commit there is no cooperative deadline refusal: digest, receipt and reply
-completion remain subject to the Node long timer's hard stop. On download,
-`walk_budget_exhausted` maps to `outcome_unknown` if a request was issued and to
+completion remain subject to the Node effective call timer's hard stop. On
+download, `walk_budget_exhausted` maps to `outcome_unknown` if a request was issued and to
 `provider_timeout` before issuance, without charging local exhaustion as a
 provider circuit-breaker failure. The earlier provider-walk decision below is
 retained as history; see the linked retry configuration for the current model.
@@ -816,8 +857,10 @@ until parity is demonstrated.
 - Before router validation, normalise a full legacy Z-Library `bookDetails`
   result to `source=zlibrary` and `source_ref={id, hash}`; do not normalise raw
   direct-ID parameters.
-- Keep rename, validation, RAG processing, and final bundle construction in
-  the shared post-acquisition pipeline.
+- Keep rename, validation, and acquisition receipt finalization in the shared
+  post-acquisition pipeline. RAG processing and final processing bundle
+  construction from the original plan were removed for
+  [acquisition-only 2.0](../text-processing-migration.md).
 - Reject source/ref mismatches and raw-ID-only input at the router boundary.
 
 ### Stage 4: route search and optional capabilities

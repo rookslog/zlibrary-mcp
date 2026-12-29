@@ -1,6 +1,6 @@
 {
   "locks": {
-    "package-lock.json": "029184cbac9c062fc465b507391d8433113dfac1914cc15c69a0a629a9c200a4",
+    "package-lock.json": "ab8ede6c4d53ed7c01a7caab9a28dbe49e37f1fc031bf5a24e2eefd14f84bb57",
     "uv.lock": "4ae2d2cf5221dcf1de1ad480be9d0c0e844269b7f45df02b7744cd07fe53607d",
     "zlibrary/setup.cfg": "f6f87201a3f305d2d8be6e9edd7dba94f1add456e99e6e5a1692f9e1062d185e"
   },
@@ -18,7 +18,7 @@
     {
       "kind": "Node",
       "name": "@modelcontextprotocol/sdk",
-      "version": "1.32.2",
+      "version": "1.32.3",
       "location": "node_modules/@modelcontextprotocol/sdk",
       "license": "MIT",
       "notices": {

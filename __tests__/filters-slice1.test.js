@@ -84,3 +84,115 @@ test.each([['afrikaans','af'],['swahili','sw']])('Anna %s request admits extract
 test.each([['Central khmer','central_khmer'],['Luba katanga','luba-katanga']])('spaced language %s transmits native %s without literal-warning evidence',async(spaced,native)=>{
  const calls=[];const {call}=await fixture(async(_op,args)=>{calls.push(args.languages);return {books:[zrow('Match',{language:spaced})]};},zenv);const a=await call({query:'book',sources:['zlibrary'],languages:[spaced]});const b=await call({query:'book',sources:['zlibrary'],languages:[native]});expect(a.rows.map(r=>r.title)).toEqual(['Match']);expect(b.rows.map(r=>r.title)).toEqual(['Match']);expect(calls).toEqual([[native],[native]]);expect(a.sources.zlibrary.filtering.unrecognized).toBeUndefined();
 });
+
+test.each(['libgen', 'annas', 'zlibrary'])(
+  '%s filters raw years without changing unfiltered displays or filling a short page',
+  async source => {
+    const books = [
+      ['Exponent', '2e3'],
+      ['Decimal', '2000.0'],
+      ['Hexadecimal', '0x7d0'],
+      ['Number', 2000],
+      ['Digits', '2000'],
+      ['Date', '2000 Juin 12'],
+      ['Outside', 1999],
+    ].map(([title, year]) => ({ ...row(title, 'pdf', { year }), id: title }));
+    const invoke = jest.fn(async () => ({ books }));
+    const { call } = await fixture(invoke, zenv);
+    const request = { query: 'book', sources: [source], limit: 10 };
+    const filtered = await call({ ...request, year_from: 2000, year_to: 2000 });
+    expect(filtered.rows.map(r => [r.title, r.year])).toEqual([
+      ['Number', 2000], ['Digits', 2000], ['Date', 2000],
+    ]);
+    expect(filtered.sources[source].filtering).toMatchObject({
+      examined: 7, matched: 3, rejected: 1, unknown: 3,
+    });
+    expect(filtered.next_cursor).toBeUndefined();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    const unfiltered = await call(request);
+    expect(unfiltered.rows.map(r => [r.title, r.year])).toEqual([
+      ['Exponent', 2000], ['Decimal', 2000], ['Hexadecimal', 2000],
+      ['Number', 2000], ['Digits', 2000], ['Date', 2000], ['Outside', 1999],
+    ]);
+    expect(unfiltered.sources[source].filtering).toBeUndefined();
+  },
+);
+
+test('a full upstream year-filtered window does not fetch another page automatically', async () => {
+  const books = Array.from({ length: 50 }, (_, i) => zrow(`Book ${i}`, {
+    year: i === 0 ? '2000' : '2e3',
+  }));
+  const invoke = jest.fn(async () => ({ books }));
+  const { call } = await fixture(invoke, zenv);
+  const reply = await call({ query: 'Book', sources: ['zlibrary'], year_from: 2000, limit: 10 });
+  expect(reply.rows.map(r => r.title)).toEqual(['Book 0']);
+  expect(reply.sources.zlibrary).toMatchObject({
+    rows: 1, more: true, filtering: { examined: 50, matched: 1, rejected: 0, unknown: 49 },
+  });
+  expect(reply.next_cursor).toEqual(expect.any(String));
+  expect(invoke).toHaveBeenCalledTimes(1);
+});
+
+test('the adapter window counts raw year outcomes before assembly recomputes them', async () => {
+  const books = [
+    row('Ambiguous', 'pdf', { year: '2e3' }),
+    row('Readable', 'pdf', { year: '2000 Juin' }),
+  ];
+  const tools = new AcquisitionTools(async () => ({ books }), {});
+  const adapter = tools.registry.sources.find(spec => spec.name === 'libgen');
+  const window = await adapter.searchWindow(
+    { query: 'book', year_to: 2000, limit: 50, multiSource: false },
+    new AbortController().signal,
+  );
+  expect(window.accepted).toBe(1);
+  expect(window.rows.map(r => r.filterResult.status)).toEqual(['unknown', 'pass']);
+});
+
+test.each(['libgen', 'annas', 'zlibrary'])(
+  '%s adapter counts and assembly agree on raw year outcomes',
+  async source => {
+    const books = [
+      row('Ambiguous match', 'pdf', { year: '2e3' }),
+      row('Ambiguous rejection', 'pdf', { year: '1999.0' }),
+      row('Readable match', 'pdf', { year: '2000 Juin' }),
+      row('Readable rejection', 'pdf', { year: 1999 }),
+    ];
+    const invoke = jest.fn(async () => ({ books }));
+    const { call, server } = await fixture(invoke, zenv);
+    const request = { query: 'book', year_from: 2000 };
+    const reply = await call({ ...request, sources: [source] });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    const adapter = server.tools.registry.sources.find(spec => spec.name === source);
+    const window = await adapter.searchWindow(
+      { ...request, limit: 50, multiSource: false },
+      new AbortController().signal,
+    );
+    expect(window.rows.map(r => r.filterResult.status)).toEqual([
+      'unknown', 'unknown', 'pass', 'fail',
+    ]);
+    expect(window.accepted).toBe(1);
+    expect(reply.sources[source]).toMatchObject({
+      rows: window.accepted,
+      filtering: { examined: 4, matched: 1, rejected: 1, unknown: 2 },
+    });
+    expect(reply.rows.map(r => r.title)).toEqual(['Readable match']);
+  },
+);
+
+test('a selectable ambiguous-year alternate stays unknown when reading its detail', async () => {
+  const md5 = 'a'.repeat(32);
+  const { call, client } = await fixture(async () => ({
+    books: [
+      row('Ambiguous', 'pdf', { md5, id: 'ambiguous', year: '2e3' }),
+      row('Readable', 'pdf', { md5, id: 'readable', year: '2000' }),
+    ],
+  }));
+  const reply = await call({ query: 'book', sources: ['libgen'], year_to: 2000 });
+  expect(reply.rows.map(r => r.title)).toEqual(['Readable']);
+  const alternate = reply.rows[0].other_copies[0];
+  expect(alternate).toMatchObject({ filter: 'unknown', unknown: ['year'] });
+  const detail = (await client.callTool({
+    name: 'get_book', arguments: { ref: alternate.ref },
+  })).structuredContent;
+  expect(detail).toMatchObject({ year: 2000, filter: 'unknown', unknown: ['year'] });
+});

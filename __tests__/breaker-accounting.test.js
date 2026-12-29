@@ -359,6 +359,54 @@ test.each([
   expect(unit.getState()).toBe('CLOSED');
 });
 
+test('an unsuccessful EAPI search reply neither counts nor heals, including as a probe', async () => {
+  await load({ ZLIBRARY_SESSION_MODE: 'per-call' });
+  const search = () => api.searchBooks({ query: 'offline' });
+  // Exact stderr envelope pinned by test_unsuccessful_business_reply_is_source_failure.
+  function businessFailure() {
+    return Object.assign(new Error('Python exited with code 1'), {
+      exitCode: 1,
+      stderr: JSON.stringify({
+        error: 'EAPI request failed (ambiguous_status)',
+        type: 'RuntimeError',
+        details: { reason: 'protocol_error' },
+        diagnostics: {
+          failure_kind: 'ambiguous_status',
+          attempt: 1,
+          refresh_count: 0,
+          request_id: '12345678-1234-4123-8123-123456789012',
+        },
+      }),
+    });
+  }
+  const failure = { context: { details: { reason: 'protocol_error' } } };
+
+  operationFailure = true;
+  for (let i = 0; i < 2; i++) {
+    await expect(search()).rejects.toThrow('offline outage');
+  }
+  expect(health()).toEqual({ state: 'CLOSED', failures: 2 });
+  operationFailure = false;
+  runner.mockRejectedValueOnce(businessFailure());
+  await expect(search()).rejects.toMatchObject(failure);
+  expect(health()).toEqual({ state: 'CLOSED', failures: 2 });
+
+  operationFailure = true;
+  await expect(search()).rejects.toThrow('offline outage');
+  expect(health()).toEqual({ state: 'OPEN', failures: 3 });
+  operationFailure = false;
+  jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 60001);
+  runner.mockImplementationOnce(async () => {
+    expect(health()).toEqual({ state: 'HALF_OPEN', failures: 3 });
+    throw businessFailure();
+  });
+  await expect(search()).rejects.toMatchObject(failure);
+  expect(health()).toEqual({ state: 'OPEN', failures: 3 });
+  runner.mockResolvedValueOnce(envelope({ books: [] }));
+  await expect(search()).resolves.toEqual({ books: [] });
+  expect(health()).toEqual({ state: 'CLOSED', failures: 0 });
+});
+
 test('reset during a HALF_OPEN probe frees the probe slot', async () => {
   const { CircuitBreaker } = await import('../dist/lib/circuit-breaker.js');
   const unit = new CircuitBreaker({ threshold: 1, timeout: 10 });

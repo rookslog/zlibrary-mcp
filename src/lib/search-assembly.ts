@@ -33,6 +33,7 @@ export type CollectedSource =
       state: 'answered';
       ms: number;
       copies: readonly CatalogueCopy[];
+      rawBookYear?: true;
       more?: true;
       nativeSent?: Readonly<Record<string, unknown>>;
     }
@@ -289,7 +290,13 @@ export function prepareSearch(
         return invalid('Copy identity changed source or reused a reference.');
       refs.add(copy.ref);
       const filterResult = checkMergedRowFilters(
-        { ...copy.metadata, extension: copy.metadata.format },
+        {
+          ...copy.metadata,
+          // Built-in windows use the raw year, even when unknown. Registered
+          // adapters own their metadata regardless of the shape of their book.
+          ...(result.rawBookYear ? { year: copy.book?.year } : {}),
+          extension: copy.metadata.format,
+        },
         plan.request,
       );
       if (filterResult.status === 'pass') matched++;

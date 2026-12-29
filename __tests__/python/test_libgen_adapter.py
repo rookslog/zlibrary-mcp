@@ -755,7 +755,7 @@ class TestLibgenAdapterUserAgent:
         monkeypatch.setenv("LIBGEN_USER_AGENT", "my-crawler/2.0")
         monkeypatch.setenv("BOOK_SOURCE_READ_TIMEOUT", "7")
         libgen_mod._search_requests.user_agent = None
-        LibgenSearch(mirror="li").search_default("x")
+        LibgenSearch(mirror="li").search_default("ethics")
 
         assert captured["headers"]["User-Agent"] == "my-crawler/2.0"
         assert captured["timeout"] == (10.0, 7.0)

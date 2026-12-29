@@ -14,6 +14,7 @@ import {
   futureDownloadSchema,
 } from './additive-fixture.js';
 import { assertAccounting } from './model-assertions.js';
+import { windowFixture } from './window-fixture.js';
 beforeEach(() => jest.useFakeTimers({ now: 1000000 }));
 afterEach(() => {
   jest.clearAllTimers();
@@ -53,6 +54,67 @@ test('F46 executable fourth-source digest extraction participates in the same fi
   expect(reply.rows[0].route_basis).toBe('operator_order');
   assertAccounting(reply, names, ['libgen', 'held']);
 });
+test.each([
+  [2001, 2001, 2, 0],
+  [1990, 1995, 0, 2],
+])(
+  'registered extension filters years %i–%i using its metadata',
+  async (from, to, matched, rejected) => {
+    const f = extensionFixture({ count: 2 });
+    const reply = await f.tools.call('search', {
+      query: 'Solaris',
+      sources: ['held'],
+      year_from: from,
+      year_to: to,
+    });
+    expect(reply.sources.held).toMatchObject({
+      state: matched ? 'rows' : 'empty',
+      rows: matched,
+      filtering: { examined: 2, matched, rejected, unknown: 0 },
+    });
+    expect(reply.rows.map((row) => row.year)).toEqual(Array(matched).fill(2001));
+    expect(f.events.search).toEqual(['held']);
+  },
+);
+
+test.each(names)('registered %s keeps metadata authority for every book shape', async (source) => {
+  const rows = [
+    { id: 'missing-year', book: {}, metadata: { title: 'Missing year', year: 2001 } },
+    {
+      id: 'conflict-pass',
+      book: { year: 1990 },
+      metadata: { title: 'Conflict pass', year: 2001 },
+    },
+    {
+      id: 'conflict-fail',
+      book: { year: 2001 },
+      metadata: { title: 'Conflict fail', year: 1990 },
+    },
+    { id: 'no-book', metadata: { title: 'No book', year: 2001 } },
+    { id: 'unknown', book: { year: 2001 }, metadata: { title: 'Unknown year' } },
+  ];
+  let window;
+  const f = extensionFixture({
+    delay: async (_name, request) => {
+      window = windowFixture(rows, {}, request);
+      return window;
+    },
+  });
+  const reply = await f.tools.call('search', {
+    query: 'Solaris',
+    sources: [source],
+    year_from: 2001,
+    year_to: 2001,
+  });
+  expect(window.accepted).toBe(3);
+  expect(reply.sources[source]).toMatchObject({
+    state: 'rows',
+    rows: window.accepted,
+    filtering: { examined: 5, matched: 3, rejected: 1, unknown: 1 },
+  });
+  expect(reply.rows.map((row) => row.title)).toEqual(['Missing year', 'Conflict pass', 'No book']);
+  expect(f.events.search).toEqual([source]);
+});
 test('registered-source advertised input bounds accept four distinct names and public bounds reject held', () => {
   const definitions = entry.toolDefinitionsFor(names);
   const schema = definitions.find((t) => t.name === 'search').inputSchema;
@@ -83,6 +145,31 @@ test('fourth-source details use its registered owner and keep source identity', 
   });
   expect(f.events.detail.map((x) => x.slice(0, 2))).toEqual([['held', 'held-0']]);
   expect(f.events.acquire).toEqual([]);
+});
+test.each([
+  ['held', '2000.0'],
+  ['libgen', '2e3'],
+  ['zlibrary', '0x7d0'],
+  ['annas', '+2000'],
+])('registered %s detail filters on the display year for %s', async (source, year) => {
+  const f = extensionFixture({
+    delay: async (_name, request) =>
+      windowFixture(
+        [{ id: 'book', book: { year }, metadata: { title: 'Solaris', year: 2000 } }],
+        {},
+        request,
+      ),
+  });
+  const reply = await f.tools.call('search', {
+    query: 'Solaris',
+    sources: [source],
+    year_from: 2000,
+  });
+  expect(reply.rows).toHaveLength(1);
+  expect(reply.rows[0]).toMatchObject({ source, year: 2000 });
+  const detail = await f.tools.call('get_book', { ref: reply.rows[0].ref });
+  expect(detail).toMatchObject({ source, year: 2000, filter: 'pass' });
+  expect(detail).not.toHaveProperty('unknown');
 });
 test('fourth-source fulfillment uses its registered owner once and never the generic bridge', async () => {
   const f = extensionFixture();

@@ -347,11 +347,15 @@ test.each(['complete', 'reused'])(
 );
 
 test('in-flight selected detail survives parent eviction and omits expired sibling refs', async () => {
+  const started = Promise.withResolvers();
   let release;
   const tools = new AcquisitionTools(
     async (operation, args) =>
       operation === 'get_book_metadata_complete'
-        ? new Promise((resolve) => (release = resolve))
+        ? new Promise((resolve) => {
+            release = resolve;
+            started.resolve();
+          })
         : answer(operation, args),
     env,
     { recordCapacity: 1 },
@@ -359,7 +363,8 @@ test('in-flight selected detail survives parent eviction and omits expired sibli
   const first = await tools.call('search', { query: 'Solaris', sources: ['libgen', 'zlibrary'] });
   const selected = refs(first).find((c) => c.source === 'zlibrary');
   const pending = tools.call('get_book', { ref: selected.ref });
-  await Promise.resolve();
+  await started.promise;
+  expect(release).toEqual(expect.any(Function));
   await tools.call('search', { query: 'Other', sources: ['libgen'] });
   release({ title: 'Fresh detail' });
   const reply = await pending;
@@ -370,18 +375,23 @@ test('in-flight selected detail survives parent eviction and omits expired sibli
   expect((await tools.call('get_book', { ref: selected.ref })).error.code).toBe('ref_unavailable');
 });
 test('eviction during a failed transfer cannot replace its source failure with a relation-cache error', async () => {
+  const started = Promise.withResolvers();
   let reject;
   const tools = new AcquisitionTools(
     async (operation, args) =>
       operation === 'acquire_book'
-        ? new Promise((_resolve, fail) => (reject = fail))
+        ? new Promise((_resolve, fail) => {
+            reject = fail;
+            started.resolve();
+          })
         : answer(operation, args),
     env,
     { recordCapacity: 1 },
   );
   const first = await tools.call('search', { query: 'Solaris', sources: ['libgen', 'zlibrary'] });
   const pending = tools.call('download', { ref: first.rows[0].ref });
-  await Promise.resolve();
+  await started.promise;
+  expect(reject).toEqual(expect.any(Function));
   await tools.call('search', { query: 'Other', sources: ['libgen'] });
   reject({ context: { details: { reason: 'read_timeout', request_issued: true } } });
   const reply = await pending;

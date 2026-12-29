@@ -373,10 +373,13 @@ The published Docker image is still 1.4.0 until 2.0 is released.
 | `ZLIBRARY_EAPI_DOMAIN` | Optional pinned EAPI domain |
 | `LOG_LEVEL` | `silent`, `error`, `warn`, `info` (default), `debug`; diagnostics use stderr |
 | `BOOK_SOURCE_WALK_BUDGET` | Search or download-resolution walk budget in seconds; default `165` |
+| `BOOK_SOURCE_TOTAL_TIMEOUT` | Per-source request budget in seconds (default `45`), bounded by the remaining walk budget |
+| `BOOK_SOURCE_PREFLIGHT` | DNS/TCP reachability probe (`true` by default); skipped when a proxy applies |
 | `BOOK_SOURCE_PREFLIGHT_TIMEOUT` | Aggregate DNS + TCP preflight budget in seconds; default `5` |
 | `BOOK_SOURCE_DOWNLOAD_TIMEOUT` | Source resolution + transfer chain base in seconds; default `1500` |
 | `BOOK_SOURCE_DOWNLOAD_FLOOR_SPEED` | Known-size allowance calculation in bytes/second; default `40960` (40 KiB/s), not a minimum-speed cutoff |
 | `BOOK_SOURCE_DOWNLOAD_TIMEOUT_CEILING` | Size-scaled chain ceiling in seconds; default `3600`, effective ceiling at least the configured base |
+| `BOOK_SOURCE_DOWNLOAD_RESUME_ATTEMPTS` | Extra `Range` requests to resume a dropped source transfer within one call (default `2`, at most `10`, `0` disables); they share the download deadline |
 | `PYTHON_BRIDGE_TIMEOUT` | Ordinary bridge deadline in milliseconds; default `240000` |
 | `PYTHON_BRIDGE_LONG_TIMEOUT` | Acquisition deadline in milliseconds; default `3900000` |
 | `ZLIBRARY_SESSION_MODE` | `memory` (default) or `per-call`; unknown modes fail at startup |

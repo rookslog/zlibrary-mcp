@@ -36,7 +36,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## Node: @modelcontextprotocol/sdk 1.32.2
+## Node: @modelcontextprotocol/sdk 1.32.3
 
 Location: `node_modules/@modelcontextprotocol/sdk`
 

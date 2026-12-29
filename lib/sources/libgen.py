@@ -196,6 +196,11 @@ class _RequestsWithUA:
 
     def get(self, url: str, **kwargs) -> requests.Response:
         headers = kwargs.pop("headers", None) or {}
+        # libgen-api-enhanced >= 1.4 always sends its own User-Agent and a fixed
+        # 30 s timeout; configured values must win.
+        if (headers.get("User-Agent") or "").startswith("libgen-api-enhanced/"):
+            headers.pop("User-Agent")
+            kwargs.pop("timeout", None)
         headers.setdefault("User-Agent", self.user_agent or get_user_agent())
         # libgen-api-enhanced omits the timeout on some calls; a mirror that
         # accepts the connection and never responds would otherwise hold the

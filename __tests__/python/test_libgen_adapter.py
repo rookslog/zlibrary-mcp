@@ -738,6 +738,28 @@ class TestLibgenAdapterUserAgent:
 
         assert captured["headers"]["User-Agent"] == "custom"
 
+    def test_library_search_sends_configured_agent_and_timeout(self, monkeypatch):
+        """A real library search must send the configured UA and timeout, not the
+        library's own: from 1.4 libgen-api-enhanced fills in both itself."""
+        from libgen_api_enhanced import LibgenSearch
+
+        from lib.sources import libgen as libgen_mod
+
+        captured = {}
+
+        def fake_get(url, headers=None, **kwargs):
+            captured.update(kwargs, headers=headers)
+            return MagicMock(status_code=200, text='<table id="tablelibgen"></table>')
+
+        monkeypatch.setattr(libgen_mod.requests, "get", fake_get)
+        monkeypatch.setenv("LIBGEN_USER_AGENT", "my-crawler/2.0")
+        monkeypatch.setenv("BOOK_SOURCE_READ_TIMEOUT", "7")
+        libgen_mod._search_requests.user_agent = None
+        LibgenSearch(mirror="li").search_default("ethics")
+
+        assert captured["headers"]["User-Agent"] == "my-crawler/2.0"
+        assert captured["timeout"] == (10.0, 7.0)
+
 
 STUB_PAGE_HTML = (
     "<!DOCTYPE html><html><head><title>Welcome to nginx!</title>"
